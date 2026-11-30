@@ -9,7 +9,7 @@ MAC = sys.platform == "darwin"
 ICON = os.path.join(SPECPATH, "hanpaper.icns" if MAC else "hanpaper.ico")
 
 datas = [(os.path.join(SRC, "static"), "hanpaper/static")]
-hidden = ["server", "papers", "pdfcore", "llm", "chat", "settings", "paths", "sources", "texsrc", "docxsrc", "latex", "synctex",
+hidden = ["server", "papers", "pdfcore", "llm", "chat", "settings", "updates", "paths", "sources", "texsrc", "docxsrc", "latex", "synctex",
           "pymupdf", "anthropic", "openai", "lxml.etree"]
 hidden += ["webview.platforms.cocoa"] if MAC else ["webview.platforms.winforms", "webview.platforms.edgechromium", "clr"]
 excludes = ["tkinter", "matplotlib", "numpy.tests", "pytest", "IPython"]
@@ -21,5 +21,5 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Hanpaper", icon=ICON 
 coll = COLLECT(exe, a.binaries, a.datas, name="Hanpaper")
 if MAC:
     app = BUNDLE(coll, name="Hanpaper.app", icon=ICON if os.path.exists(ICON) else None, bundle_identifier="io.github.mingjaam.hanpaper",
-                 info_plist={"CFBundleDisplayName": "한페이퍼", "CFBundleShortVersionString": "1.1.0", "NSHighResolutionCapable": True,
+                 info_plist={"CFBundleDisplayName": "한페이퍼", "CFBundleShortVersionString": "1.2.0", "NSHighResolutionCapable": True,
                              "CFBundleDocumentTypes": [{"CFBundleTypeName": "PDF", "LSItemContentTypes": ["com.adobe.pdf"], "CFBundleTypeRole": "Viewer"}]})
