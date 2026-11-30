@@ -913,8 +913,15 @@ function md(src) {
     } else table.forEach(l => out.push(`<p>${inline(l)}</p>`));
     table = [];
   };
-  for (const line of s.split("\n")) {
-    if (/^\s*\|.*\|\s*$/.test(line) || (table.length === 1 && isSep(line))) {
+  // the rows of one table sometimes come with blank lines between them: drop a blank line that sits between two "|" lines
+  const raw = s.split("\n"), piped = l => /\|/.test(l || "") && !!(l || "").trim();
+  const near = (i, d) => { for (let j = i + d; j >= 0 && j < raw.length; j += d) if (raw[j].trim()) return raw[j]; return ""; };
+  const lines = raw.filter((l, i) => l.trim() || !(piped(near(i, -1)) && piped(near(i, 1))));
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // a table starts at "| a | b |", or at "a | b" followed by a "---|---" line; it goes on while lines hold "|"
+    const starts = /^\s*\|.*\|\s*$/.test(line) || (piped(line) && isSep(lines[i + 1] || "") && lines[i + 1].includes("|"));
+    if (table.length ? piped(line) : starts) {
       if (list) { out.push(`</${list.t}>`); list = null; }
       table.push(line); continue;
     }

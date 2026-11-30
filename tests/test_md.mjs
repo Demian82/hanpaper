@@ -20,6 +20,21 @@ t("table with alignment", () => {
 });
 t("pipes in a sentence are not a table", () => {
   assert.doesNotMatch(md("a | b"), /<table>/);
+  assert.doesNotMatch(md("a | b\n\nc | d"), /<table>/);
+  assert.doesNotMatch(md("a | b\n---\nnext"), /<table>/);       // a horizontal rule is not a separator row
+});
+t("table rows separated by blank lines", () => {
+  const out = md("기관별 장비\n\n| 항목 | 기관 1 | 기관 2 |\n\n|:---|:---:|:---:|\n\n| 제조사 | Siemens | GE |\n\n| 두께 | 1.0 mm | **1.25 mm** |\n\n그래도 깨지면");
+  assert.match(out, /<th>항목<\/th><th style="text-align:center">기관 1<\/th>/);
+  assert.equal((out.match(/<tr>/g) || []).length, 3);
+  assert.match(out, /<td style="text-align:center"><b>1.25 mm<\/b><\/td>/);
+  assert.match(out, /<p>기관별 장비<\/p>/);
+  assert.match(out, /<p>그래도 깨지면<\/p>/);
+});
+t("table without outer pipes", () => {
+  const out = md("항목 | 값\n---|---\na | 1\nb | 2");
+  assert.match(out, /<th>항목<\/th><th>값<\/th>/);
+  assert.equal((out.match(/<tr>/g) || []).length, 3);
 });
 t("inline and display math", () => {
   const out = md("식 $T_i = D_i / B$ 와\n$$\\sum_i x_i$$");
