@@ -22,6 +22,7 @@ DEFAULTS = {
     "translate_tables": True,
     "web_search": True,
     "theme": "system",
+    "update_check": True,               # look for a newer release on GitHub now and then
 }
 _lock = threading.Lock()
 _cache = None

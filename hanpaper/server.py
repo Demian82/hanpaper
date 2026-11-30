@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import chat
@@ -18,6 +19,7 @@ import papers
 import paths
 import pdfcore
 import settings
+import updates
 
 TOKEN = secrets.token_hex(16)
 HOOKS = {"app": False, "pick": None, "save": None, "focus": None, "reveal": None, "theme": None}
@@ -81,6 +83,10 @@ class H(BaseHTTPRequestHandler):
                 if not f.startswith(os.path.normpath(paths.STATIC)):
                     return self._send(403, {"error": "forbidden"})
                 return self._file(f, cache=f.endswith((".ttf", ".woff2", ".otf")))
+            if path == "/api/update":
+                if not settings.get().get("update_check", True):
+                    return self._send(200, {"newer": False, "current": paths.VERSION})
+                return self._send(200, updates.check())
             if path == "/api/state":
                 return self._send(200, {"library": papers.library(), "settings": settings.public(), "app": bool(HOOKS["app"]),
                                         "models": llm.MODELS, **llm.status(), "platform": sys.platform,
@@ -105,6 +111,7 @@ class H(BaseHTTPRequestHandler):
         if sub == "/progress":
             m = p.meta()
             return self._send(200, {"status": m.get("status"), "progress": m.get("progress"), "error": m.get("error"),
+                                    "analyzed": os.path.exists(p.f("doc.json")),
                                     "page_rev": m.get("page_rev") or {}, "rev": m.get("rev", 0), "running": bool(p.job and p.job.alive()),
                                     "field": m.get("field"), "title": m.get("title"), "step": m.get("step"),
                                     "ko_pages": m.get("ko_pages") if p.is_src else None, "build_error": m.get("build_error"),
@@ -123,15 +130,42 @@ class H(BaseHTTPRequestHandler):
             r = [float(x) for x in q.get("r", "").split(",")]
             return self._file(p.crop_png(m.group(1), int(m.group(2)), r))
         if sub == "/chat":
-            c = chat.of(p)
-            since = int(q.get("rev", 0))
-            snap = c.snapshot()
-            if snap["rev"] == since:
-                return self._send(200, {"rev": since, "same": True, "running": snap["running"]})
-            return self._send(200, snap)
+            return self._send(200, chat.of(p).since(int(q.get("rev", 0)), int(q.get("gen", 0)), int(q.get("n", 0))))
+        if sub == "/chatstream":
+            return self._chat_stream(chat.of(p), int(q.get("rev", 0)), int(q.get("gen", 0)), int(q.get("n", 0)))
         if sub == "/original.pdf":
             return self._file(p.pdf, cache=False)
         return self._send(404, {"error": "not found"})
+
+    def _chat_stream(self, c, rev, gen, n):
+        """Server-sent events: each change of the conversation as it happens, until the answer is done."""
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        until = time.time() + 300
+        try:
+            while time.time() < until:
+                r = c.wait(rev, gen, n, 15)
+                if r.get("same"):
+                    if not r["running"]:
+                        self.wfile.write(b"data: " + json.dumps(r).encode() + b"\n\n")
+                        break
+                    self.wfile.write(b": ping\n\n")         # keeps the connection alive while the model thinks
+                else:
+                    rev = r["rev"]
+                    if "items" in r:
+                        gen, n = r["gen"], len(r["items"])
+                    self.wfile.write(b"data: " + json.dumps(r, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                    if not r["running"]:
+                        break
+                self.wfile.flush()
+                time.sleep(0.05)                           # gather a few tokens per event
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     # ---- POST
     def do_POST(self):
@@ -164,6 +198,12 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/focus":
                 if HOOKS["focus"]:
                     HOOKS["focus"]()
+                return self._send(200, {"ok": True})
+            if path == "/api/openurl":                # links in answers open in the user's browser, not inside the app window
+                url = str(body.get("url") or "")
+                if not re.match(r"^https?://", url, re.I):
+                    return self._send(400, {"error": "열 수 없는 주소입니다"})
+                webbrowser.open(url)
                 return self._send(200, {"ok": True})
             if path == "/api/theme":
                 if HOOKS["theme"]:
@@ -237,11 +277,16 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if act == "chatclear":
             return self._send(200, {"ok": chat.of(p).clear()})
+        if act == "chatretry":
+            return self._send(200, {"ok": chat.of(p).retry()})
+        if act == "chatrewind":
+            r = chat.of(p).rewind()
+            return self._send(200, {"ok": bool(r), **(r or {})})
         if act == "export":
             kind = b.get("kind", "ko")
             base = re.sub(r"\.(tar\.gz|tgz|zip|tar|gz|tex|docx|pdf)$", "", p.meta().get("file") or "paper", flags=re.I)
-            suffix = {"ko": "_한글", "en": "_원문", "side": "_대역", "src": "_한글"}[kind]
-            ext = ".pdf" if kind != "src" else (".docx" if p.kind == "docx" else ".zip")
+            suffix = {"ko": "_한글", "en": "_원문", "side": "_대역", "src": "_한글", "chat": "_질문기록"}[kind]
+            ext = {"src": ".docx" if p.kind == "docx" else ".zip", "chat": ".md"}.get(kind, ".pdf")
             name = f"{base}{suffix}{ext}"
             if HOOKS["save"]:
                 out = HOOKS["save"](name)
@@ -249,7 +294,11 @@ class H(BaseHTTPRequestHandler):
                     return self._send(200, {"cancel": True})
             else:
                 out = os.path.join(os.path.expanduser("~"), "Downloads", name)
-            papers.export(p, kind, out, with_marks=b.get("marks", True))
+            if kind == "chat":
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(chat.of(p).markdown())
+            else:
+                papers.export(p, kind, out, with_marks=b.get("marks", True))
             if b.get("reveal") and HOOKS["reveal"]:
                 HOOKS["reveal"](out)
             return self._send(200, {"ok": True, "path": out})

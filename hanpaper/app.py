@@ -127,7 +127,7 @@ def main():
     def save(name):
         start = os.path.join(os.path.expanduser("~"), "Documents")
         ext = os.path.splitext(name)[1].lower() or ".pdf"
-        label = {".pdf": "PDF (*.pdf)", ".zip": "LaTeX 소스 압축 (*.zip)", ".docx": "Word (*.docx)"}.get(ext, f"(*{ext})")
+        label = {".pdf": "PDF (*.pdf)", ".zip": "LaTeX 소스 압축 (*.zip)", ".docx": "Word (*.docx)", ".md": "Markdown (*.md)"}.get(ext, f"(*{ext})")
         r = window.create_file_dialog(webview.SAVE_DIALOG, directory=start if os.path.isdir(start) else "", save_filename=name,
                                       file_types=(label,))
         if not r:

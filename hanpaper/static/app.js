@@ -279,7 +279,9 @@ class Viewer {
   load() {
     this.inner.innerHTML = ""; this.pages = [];
     const list = pagesOf(this.side);
-    if (this.side === "ko" && isSrc() && !list.length && app.paper) {
+    if (app.paper && !(app.paper.pages || []).length) {
+      this.inner.append(h("div", { class: "nopages" }, h("i", { class: "spin" }), h("span", {}, analyzingText())));
+    } else if (this.side === "ko" && isSrc() && !list.length && app.paper) {
       this.inner.append(h("div", { class: "nopages" }, h("i", { class: "spin" }),
         h("span", {}, app.paper.kind === "tex" ? "번역한 LaTeX 소스로 한국어 PDF를 조판합니다. 번역이 조금 진행되면 나타나요." : "번역한 Word 문서로 한국어 PDF를 만듭니다. 번역이 조금 진행되면 나타나요.")));
     }
@@ -478,6 +480,7 @@ const Reader = {
     if (!app.paper) return;
     if (this.tab === "figs") return this.renderFigs();
     if (this.tab === "gloss") return this.renderGloss();
+    if (!(app.paper.pages || []).length) { this.doc.append(h("div", { class: "nopages" }, h("i", { class: "spin" }), h("span", {}, analyzingText()))); return; }
     const d = app.paper, units = app.order.map(id => app.units.get(id)).filter(Boolean);
     // where each picture goes: figures before their caption, algorithm/code boxes after it, loose ones by position
     const before = {}, after = {}, loose = {};
@@ -727,9 +730,18 @@ function toggleMark(ids) {
 
 /* ================================================================== chat */
 const Chat = {
-  rev: 0, items: [], running: false,
+  rev: 0, gen: 0, items: [], running: false, stick: true, nodes: [],
   build() {
     this.log = h("div", { class: "chatlog" });
+    // follow the stream only while the user is at the bottom; scrolling up pauses it, scrolling back down resumes it
+    this.log.addEventListener("scroll", () => { this.stick = this.nearBottom(); }, { passive: true });
+    // the scroll event lands a frame later; stop following at once so a render in between cannot snap back
+    this.log.addEventListener("wheel", e => { if (e.deltaY < 0) this.stick = false; }, { passive: true });
+    this.log.addEventListener("click", e => {
+      const a = e.target.closest("a[href]");
+      if (!a || !app.st?.app) return;           // in a plain browser (dev mode) the link opens a new tab by itself
+      e.preventDefault(); api.post("/api/openurl", { url: a.href }).catch(err => toast(err.message, "err"));
+    });
     this.ta = h("textarea", { rows: 1, placeholder: "이 논문에 대해 물어보세요 (Enter 보내기 · Shift+Enter 줄바꿈)" });
     this.btn = h("button", { class: "send", title: "보내기", html: ic("send"), onclick: () => this.running ? this.stop() : this.send() });
     this.ctx = h("div", { class: "ctxchip", hidden: true });
@@ -738,8 +750,9 @@ const Chat = {
     const comp = h("div", { class: "composer" }, this.ctx, h("div", { class: "inbox" }, this.ta, this.btn));
     this.webBtn = h("button", { class: "icon", title: "웹 검색 허용", html: ic("globe"), onclick: async () => { const v = !app.st.settings.web_search; app.st.settings = await api.post("/api/settings", { web_search: v }); this.webBtn.classList.toggle("on", v); toast(v ? "필요하면 웹 검색도 합니다" : "논문 내용으로만 답합니다"); } });
     Layout.makePane("chat", [h("span", { class: "ttl" }, "질문"), h("span", { class: "sub", id: "chatModel" }), h("div", { class: "grow" }), this.webBtn,
-      h("button", { class: "icon", title: "대화 지우기", html: ic("clear"), onclick: () => this.clear() })], h("div", { style: { display: "contents" } }, this.log, comp));
+      this.clearBtn = h("button", { class: "icon", title: "대화 지우기", html: ic("clear"), onclick: () => this.clear() })], h("div", { style: { display: "contents" } }, this.log, comp));
   },
+  nearBottom() { return this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 40; },
   grow() { this.ta.style.height = "auto"; this.ta.style.height = Math.min(180, this.ta.scrollHeight) + "px"; this.btn.disabled = !this.running && !this.ta.value.trim(); },
   focus() { if (Layout.L.collapsed.chat) Layout.toggle("chat", false); this.ta.focus(); },
   updateCtx() {
@@ -760,63 +773,152 @@ const Chat = {
     if (Layout.L.collapsed.chat) Layout.toggle("chat", false);
     try {
       await api.post(`/api/p/${app.pid}/chat`, { text, context: this.context() });
-      this.ta.value = ""; this.grow(); this.running = true; this.poll();
+      this.ta.value = ""; this.grow(); this.running = true; this.stick = true; this.poll();
     } catch (e) { toast(e.message, "err"); }
   },
   async stop() { await api.post(`/api/p/${app.pid}/chatstop`).catch(() => {}); },
-  async clear() { if (this.running) return; await api.post(`/api/p/${app.pid}/chatclear`); this.rev = -1; this.poll(); },
+  async clear() {
+    if (this.running || !this.items.length) return;
+    if (!await confirmDlg("대화를 모두 지울까요?", "지우기")) return;
+    await api.post(`/api/p/${app.pid}/chatclear`); this.rev = -1; this.poll();
+  },
   async poll() {
     if (!app.pid) return;
     clearTimeout(this._t);
     const pid = app.pid;
     try {
-      const r = await api.get(`/api/p/${pid}/chat?rev=${this.rev}`);
+      const r = await api.get(`/api/p/${pid}/chat?rev=${this.rev}&gen=${this.gen}&n=${this.items.length}`);
       if (pid !== app.pid) return;
-      if (!r.same) { this.items = r.items; this.rev = r.rev; this.render(); }
-      this.running = r.running;
+      this.apply(r);
     } catch (e) { /* retry */ }
+    this.ui();
+    if (this.running) this.listen();
+  },
+  apply(r) {
+    if (r.last) { this.items[this.items.length - 1] = r.last; this.rev = r.rev; }
+    else if (!r.same) { this.items = r.items; this.rev = r.rev; this.gen = r.gen; }
+    const was = this.running;
+    this.running = r.running;
+    if (r.last || !r.same || was !== r.running) this.render();
+  },
+  ui() {
     this.btn.classList.toggle("stop", this.running); this.btn.innerHTML = ic(this.running ? "stop" : "send"); this.btn.title = this.running ? "멈추기" : "보내기"; this.grow();
-    if (this.running) this._t = setTimeout(() => this.poll(), 350);
+    this.clearBtn.disabled = this.running || !this.items.length;
+    this.clearBtn.title = this.running ? "답변이 끝나면 지울 수 있어요" : "대화 지우기";
+  },
+  /* while an answer is being written the server pushes each change (server-sent events); polling is only the fallback */
+  listen() {
+    if (this.es) return;
+    if (!window.EventSource) { this._t = setTimeout(() => this.poll(), 350); return; }
+    const pid = app.pid;
+    const es = this.es = new EventSource(`/api/p/${pid}/chatstream?rev=${this.rev}&gen=${this.gen}&n=${this.items.length}`);
+    es.onmessage = e => {
+      if (pid !== app.pid) return this.unlisten();
+      const r = JSON.parse(e.data);
+      this.apply(r); this.ui();
+      if (!r.running) this.unlisten();
+    };
+    es.onerror = () => {                          // dropped or timed out: catch up with one request, which listens again if still running
+      this.unlisten();
+      if (pid === app.pid) this._t = setTimeout(() => this.poll(), 400);
+    };
+  },
+  unlisten() { if (this.es) { this.es.close(); this.es = null; } clearTimeout(this._t); },
+  async retry() {
+    if (this.running) return;
+    try { await api.post(`/api/p/${app.pid}/chatretry`); this.stick = true; this.running = true; this.poll(); } catch (e) { toast(e.message, "err"); }
+  },
+  async rewind() {
+    if (this.running) return;
+    try {
+      const r = await api.post(`/api/p/${app.pid}/chatrewind`);
+      if (!r.ok) return;
+      if (r.units?.length) selectUnits(r.units, "chat");
+      this.ta.value = r.text || ""; this.poll(); this.focus(); this.grow();
+    } catch (e) { toast(e.message, "err"); }
   },
   render() {
-    const atBottom = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80;
-    this.log.innerHTML = "";
+    const top = this.log.scrollTop, stick = this.stick;
     if (!this.items.length) {
+      this.log.innerHTML = ""; this.nodes = [];
       const sug = ["이 논문을 3줄로 요약해줘", "핵심 기여가 뭐야?", "제안 방법을 단계별로 설명해줘", "실험 설정과 결과를 표로 정리해줘", "한계점과 후속 연구 방향은?", "모르는 용어를 쉽게 풀어줘"];
       this.log.append(h("div", { class: "chatempty" }, h("div", { class: "t" }, "이 논문에 대해 무엇이든 물어보세요"),
         h("div", { class: "hint" }, "읽기 화면에서 문단을 누르거나 글을 드래그하면 그 부분을 두고 질문할 수 있어요. 답의 ¶ 표시를 누르면 근거 문단으로 이동합니다."),
         h("div", { class: "sugg" }, ...sug.map(s => h("button", { onclick: () => this.send(s) }, s)))));
       return;
     }
-    this.items.forEach((m, i) => {
-      if (m.role === "user") {
-        this.log.append(h("div", { class: "msg user" }, m.context ? h("div", { class: "ctx", title: m.context }, "↳ " + m.context) : null, h("div", { class: "bub" }, m.text)));
-      } else {
-        const bub = h("div", { class: "bub", html: m.text ? md(m.text) : "" });
-        if (!m.text && m.streaming) bub.append(h("span", { class: "typing" }, h("i"), h("i"), h("i")));
-        $$(".cite", bub).forEach(c => c.addEventListener("click", () => selectUnits([c.dataset.id], "chat", { scroll: true })));
-        const tools = (m.tools || []).length ? h("div", { class: "tools" }, ...m.tools.map(t => h("span", {}, (t.tool === "WebFetch" ? "🔗 " : "🔎 ") + (t.arg || "웹 검색")))) : null;
-        const acts = !m.streaming && m.text ? h("div", { class: "acts" },
-          h("button", { html: ic("copy") + "복사", onclick: () => { navigator.clipboard?.writeText(m.text); toast("복사했습니다"); } })) : null;
-        this.log.append(h("div", { class: "msg ai" }, tools, bub, m.error ? h("div", { class: "err" }, m.error) : null, acts));
-      }
+    if (!this.nodes.length) this.log.innerHTML = "";   // drop the empty-state screen
+    // reuse the DOM of messages that did not change, so only the streaming answer is redrawn
+    // (keeps text selection in earlier answers and the scroll position intact)
+    const lastUser = this.items.map(m => m.role).lastIndexOf("user");
+    const next = this.items.map((m, i) => {
+      const last = i === this.items.length - 1 || i === lastUser;
+      const sig = JSON.stringify([m.role, m.text, m.context, m.streaming, m.error, m.note, (m.tools || []).length, last, last && this.running]);
+      const old = this.nodes[i];
+      if (old && old.sig === sig) return old;
+      const el = this.msgEl(m, i === this.items.length - 1, i === lastUser);
+      if (old) old.el.replaceWith(el); else this.log.append(el);
+      return { sig, el };
     });
-    if (atBottom || this.running) this.log.scrollTop = this.log.scrollHeight;
+    this.nodes.slice(next.length).forEach(n => n.el.remove());
+    this.nodes = next;
+    if (stick) this.log.scrollTop = this.log.scrollHeight; else this.log.scrollTop = top;
+    if (stick && this.log.querySelector("span.tex:not([data-k])")) loadKatex().then(() => { if (this.stick) this.log.scrollTop = this.log.scrollHeight; }).catch(() => {});
+  },
+  msgEl(m, isLast, isLastUser) {
+    if (m.role === "user") {
+      const edit = isLastUser && !this.running ? h("div", { class: "acts" }, h("button", { html: ic("redo") + "질문 고치기", title: "이 질문과 답을 지우고 입력창으로 되돌립니다", onclick: () => this.rewind() })) : null;
+      return h("div", { class: "msg user" }, m.context ? h("div", { class: "ctx", title: m.context }, "↳ " + m.context) : null, h("div", { class: "bub" }, m.text), edit);
+    }
+    const bub = h("div", { class: "bub", html: m.text ? md(m.text) : "" });
+    if (!m.text && m.streaming) bub.append(h("span", { class: "typing" }, h("i"), h("i"), h("i")));
+    $$(".cite", bub).forEach(c => c.addEventListener("click", () => selectUnits([c.dataset.id], "chat", { scroll: true })));
+    renderTex(bub);
+    const tools = (m.tools || []).length ? h("div", { class: "tools" }, ...m.tools.map(t => h("span", {}, (t.tool === "WebFetch" ? "🔗 " : "🔎 ") + (t.arg || "웹 검색")))) : null;
+    const acts = !m.streaming && (m.text || m.error) ? h("div", { class: "acts" },
+      m.text ? h("button", { html: ic("copy") + "복사", onclick: () => { navigator.clipboard?.writeText(m.text); toast("복사했습니다"); } }) : null,
+      isLast && !this.running ? h("button", { html: ic("redo") + "다시 답하기", onclick: () => this.retry() }) : null) : null;
+    return h("div", { class: "msg ai" }, m.note ? h("div", { class: "note" }, m.note) : null, tools, bub, m.error ? h("div", { class: "err" }, m.error) : null, acts);
   },
 };
 
 function md(src) {
   const blocks = [];
-  let s = String(src).replace(/```([\s\S]*?)```/g, (_, c) => { blocks.push(`<pre><code>${esc(c.replace(/^\w*\n/, ""))}</code></pre>`); return `\u0000${blocks.length - 1}\u0000`; });
+  const keep = html => { blocks.push(html); return `\u0000${blocks.length - 1}\u0000`; };
+  const tex = (t, display) => keep(`<span class="tex${display ? " d" : ""}">${esc(t.trim())}</span>`);
+  let s = String(src)
+    .replace(/```([\s\S]*?)```/g, (_, c) => keep(`<pre><code>${esc(c.replace(/^\w*\n/, ""))}</code></pre>`))
+    .replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`))
+    .replace(/\\\$/g, () => keep("$"))                                   // \$ is a plain dollar sign
+    .replace(/\$\$([\s\S]+?)\$\$/g, (_, t) => tex(t, true))
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_, t) => tex(t, true))
+    .replace(/\\\(([\s\S]+?)\\\)/g, (_, t) => tex(t, false))
+    .replace(/\$([^\s$](?:[^$\n]*[^\s$\\])?)\$(?!\d)/g, (_, t) => tex(t, false));   // $x$, but not "$5 and $10"
   s = esc(s);
   const inline = t => t
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
     .replace(/\[¶\s*(u\d+)\]/g, (_, id) => { const u = app.units.get(id); return `<span class="cite" data-id="${id}" title="${esc((u?.ko || u?.text || "").slice(0, 120))}">¶${u ? u.page + 1 + "쪽" : ""}</span>`; });
-  const out = []; let list = null;
+  const out = []; let list = null, table = [];
+  const cells = l => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+  const isSep = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+  const flushTable = () => {
+    if (!table.length) return;
+    if (table.length >= 2 && isSep(table[1])) {
+      const head = cells(table[0]), al = cells(table[1]).map(c => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "");
+      const td = (tag, c, i) => `<${tag}${al[i] ? ` style="text-align:${al[i]}"` : ""}>${inline(c)}</${tag}>`;
+      out.push(`<div class="tbl"><table><thead><tr>${head.map((c, i) => td("th", c, i)).join("")}</tr></thead><tbody>${
+        table.slice(2).map(r => `<tr>${cells(r).map((c, i) => td("td", c, i)).join("")}</tr>`).join("")}</tbody></table></div>`);
+    } else table.forEach(l => out.push(`<p>${inline(l)}</p>`));
+    table = [];
+  };
   for (const line of s.split("\n")) {
+    if (/^\s*\|.*\|\s*$/.test(line) || (table.length === 1 && isSep(line))) {
+      if (list) { out.push(`</${list.t}>`); list = null; }
+      table.push(line); continue;
+    }
+    flushTable();
     const m = line.match(/^\s*([-*•]|\d+[.)])\s+(.*)$/);
     if (m) { const t = /\d/.test(m[1]) ? "ol" : "ul"; if (!list || list.t !== t) { if (list) out.push(`</${list.t}>`); list = { t }; out.push(`<${t}>`); } out.push(`<li>${inline(m[2])}</li>`); continue; }
     if (list) { out.push(`</${list.t}>`); list = null; }
@@ -826,14 +928,15 @@ function md(src) {
     if (!line.trim()) { out.push("\n"); continue; }
     out.push(`<p>${inline(line)}</p>`);
   }
+  flushTable();
   if (list) out.push(`</${list.t}>`);
   return out.join("").replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[i]);
 }
 
 /* ================================================================== dialogs */
-function modal(title, body, foot, wide) {
+function modal(title, body, foot, wide, onClose) {
   const sc = h("div", { class: "scrim" });
-  const close = () => { sc.remove(); document.removeEventListener("keydown", key); };
+  const close = () => { if (!sc.isConnected) return; sc.remove(); document.removeEventListener("keydown", key); onClose?.(); };
   const key = e => { if (e.key === "Escape") close(); };
   const m = h("div", { class: "modal" + (wide ? " wide" : "") }, h("div", { class: "mhd" }, h("h3", {}, title), h("button", { class: "icon", html: ic("x"), onclick: close })), h("div", { class: "mbd" }, body), foot ? h("div", { class: "mft" }, foot) : null);
   sc.append(m); sc.addEventListener("mousedown", e => { if (e.target === sc) close(); });
@@ -946,7 +1049,7 @@ async function settingsDialog() {
     conn, models,
     h("div", { class: "row" }, h("div", { class: "fld", style: { flex: 1 } }, h("label", {}, "번역 꼼꼼함"), eff), h("div", { class: "fld", style: { flex: 1 } }, h("label", {}, "번역 속도"), workers)),
     h("div", { class: "fld" }, h("label", {}, "번역 범위"), sw("translate_tables", "표 안의 글자도 번역"), sw("translate_refs", "참고문헌 목록도 번역"), sw("web_search", "질문할 때 필요하면 웹 검색")),
-    h("div", { class: "fld" }, h("label", {}, "화면"), theme),
+    h("div", { class: "fld" }, h("label", {}, "화면"), theme, sw("update_check", "새 버전이 나오면 알려 주기")),
     h("div", { class: "hint" }, "번역 범위는 새로 여는 논문부터 적용됩니다. 이미 연 논문은 상단 진행 표시에서 '처음부터 다시 번역'을 누르세요.")],
     [status, h("div", { class: "grow" }), h("button", { class: "ghost", onclick: test }, "연결 테스트"),
       h("button", { class: "primary", onclick: async () => { try { await save(); d.close(); toast("설정을 저장했습니다"); } catch (e) { toast(e.message, "err"); } } }, "저장")], true);
@@ -1013,6 +1116,8 @@ function exportMenu(btn) {
     { label: "대역본 (원문 | 번역 나란히)", icon: "layout", fn: () => ex("side", true) },
     ...(app.paper?.kind === "tex" ? ["-", { head: "소스로 저장" }, { label: "번역된 LaTeX 소스 (.zip)", icon: "file", fn: () => ex("src", false) }] : []),
     ...(app.paper?.kind === "docx" ? ["-", { head: "Word로 저장" }, { label: "번역된 Word 문서 (.docx)", icon: "file", fn: () => ex("src", false) }] : []),
+    "-", { head: "질문 기록" },
+    { label: "질문과 답변 (.md)", icon: "file", disabled: !Chat.items.length, fn: () => ex("chat", false) },
   ]);
 }
 
@@ -1026,6 +1131,14 @@ const Poll = {
     let r;
     try { r = await api.get(`/api/p/${pid}/progress`); } catch (e) { this.t = setTimeout(() => this.tick(), 3000); return; }
     if (pid !== app.pid) return;
+    if (!(app.paper.pages || []).length) {
+      if (r.analyzed) {                             // a just-added file finished its analysis: show its pages now
+        try { const st = await api.get(`/api/p/${pid}`); if (pid !== app.pid) return; applyState(st); } catch (e) { /* next tick */ }
+      } else if (r.step !== app.paper.meta.step || r.status !== app.status) {
+        app.paper.meta.step = r.step; app.status = r.status;
+        $$(".nopages span").forEach(s => { s.textContent = analyzingText(); });
+      }
+    }
     const prevStatus = app.status;
     app.status = r.status;
     let changedPages = [];
@@ -1068,11 +1181,19 @@ function showProgress(r) {
     ...(r.build_error ? [{ head: "조판 오류: " + r.build_error.slice(0, 140) }] : []),
     ...(r.running ? [{ label: "번역 멈추기", icon: "stop", fn: () => api.post(`/api/p/${app.pid}/stop`).then(() => Poll.kick()) }]
       : [{ label: r.status === "done" ? "빠진 문단만 다시 번역" : "이어서 번역", icon: "redo", fn: () => api.post(`/api/p/${app.pid}/resume`).then(() => Poll.kick()) },
-         { label: "처음부터 다시 번역", icon: "redo", fn: () => { if (confirmInline("처음부터 다시 번역할까요? 직접 고친 번역도 사라집니다.")) api.post(`/api/p/${app.pid}/resume`, { restart: true }).then(() => openPaper(app.pid)); } }]),
+         { label: "처음부터 다시 번역", icon: "redo", fn: async () => { if (await confirmDlg("처음부터 다시 번역할까요? 직접 고친 번역도 사라집니다.", "다시 번역")) api.post(`/api/p/${app.pid}/resume`, { restart: true }).then(() => openPaper(app.pid)); } }]),
     { label: "설정 열기", icon: "gear", fn: settingsDialog },
   ]);
 }
-function confirmInline(msg) { return window.confirm(msg); }
+function confirmDlg(msg, okLabel = "확인", danger = true) {
+  return new Promise(res => {
+    let ok = false;
+    const btn = h("button", { class: "primary" + (danger ? " danger" : ""), onclick: () => { ok = true; d.close(); } }, okLabel);
+    const d = modal("확인", h("p", { style: { margin: 0, lineHeight: 1.6 } }, msg),
+      [h("div", { class: "grow" }), h("button", { class: "ghost", onclick: () => d.close() }, "취소"), btn], false, () => res(ok));
+    setTimeout(() => btn.focus(), 30);
+  });
+}
 
 /* ================================================================== home / library */
 function setTitle() {
@@ -1084,11 +1205,12 @@ function setTitle() {
   t.append(h("span", { class: "t", title: (m.title || m.file) + (ko ? " / " + ko : "") }, ko || m.title || m.file || ""), m.field ? h("span", { class: "chip", title: "논문 분야(용어집 기준)" }, m.field) : "");
 }
 async function showHome() {
-  app.pid = null; app.paper = null; clearTimeout(Poll.t);
+  app.pid = null; app.paper = null; clearTimeout(Poll.t); Chat.unlisten();
   $("#prog").hidden = true; setTitle();
   const homeEl = $("#home"); homeEl.hidden = false;
   try { app.st = await api.get("/api/state"); } catch (e) { /* keep old */ }
   const lib = app.st.library;
+  clearTimeout(homeTick); homeCards.clear();
   const drop = h("div", { class: "drop", onclick: openFile },
     h("div", { class: "big", html: ic("file") }), h("b", {}, "영어 논문을 끌어다 놓거나 눌러서 여세요"),
     h("span", {}, "PDF · LaTeX 소스(.zip, .tar.gz) · Word(.docx)"),
@@ -1096,14 +1218,13 @@ async function showHome() {
   const list = h("div", { class: "lib" });
   if (!lib.length) list.append(h("div", { class: "empty" }, "아직 연 논문이 없습니다"));
   for (const p of lib) {
-    const run = ["queued", "analyzing", "glossary", "translating", "building"].includes(p.status);
-    const pct = p.progress?.total ? Math.round(p.progress.done / p.progress.total * 100) : 0;
-    const st = p.status === "done" ? h("span", { class: "st done" }, "번역 완료") : p.status === "error" ? h("span", { class: "st err" }, "중단됨") : h("span", { class: "st run" }, run ? `번역 중 ${pct}%` : "대기");
+    const st = homeStatus(p);
+    homeCards.set(p.id, { st, status: p.status });
     const card = h("div", { class: "card", onclick: () => openPaper(p.id) },
       h("div", { class: "thumb" }, h("img", { loading: "lazy", src: `/api/p/${p.id}/page/ko/0.png?z=0.5&v=${p.status === "done" ? 1 : 0}`, onerror: function () { this.src = `/api/p/${p.id}/page/en/0.png?z=0.5`; } })),
       h("div", { class: "info" }, h("b", {}, p.title || p.file), h("span", {}, [p.field, p.pages && `${p.pages}쪽`, p.file].filter(Boolean).join(" · "))),
       st,
-      h("button", { class: "icon", title: "목록에서 지우기", html: ic("trash"), onclick: async e => { e.stopPropagation(); if (!confirmInline(`'${p.title || p.file}'을(를) 지울까요? 번역·형광펜도 함께 지워집니다.`)) return; await api.post(`/api/p/${p.id}/delete`); showHome(); } }));
+      h("button", { class: "icon", title: "목록에서 지우기", html: ic("trash"), onclick: async e => { e.stopPropagation(); if (!await confirmDlg(`'${p.title || p.file}'을(를) 지울까요? 번역·형광펜도 함께 지워집니다.`, "지우기")) return; await api.post(`/api/p/${p.id}/delete`); showHome(); } }));
     list.append(card);
   }
   homeEl.innerHTML = "";
@@ -1117,7 +1238,25 @@ async function showHome() {
     h("div", { class: "libh" }, h("h2", {}, "최근 논문"), h("div", { class: "grow" })), list));
   if (!app.st.claude && app.st.settings.backend === "cli")
     homeEl.querySelector(".hero").append(h("p", { style: { color: "var(--warn)", marginTop: "8px" } }, "이 PC에서 Claude Code를 찾지 못했습니다. 설정에서 API 키를 넣거나 Claude Code를 설치·로그인하세요. ", h("a", { href: "#", onclick: e => { e.preventDefault(); settingsDialog(); } }, "설정 열기")));
-  if (lib.some(p => ["queued", "analyzing", "glossary", "translating", "building"].includes(p.status))) setTimeout(() => { if (!app.pid && !$("#home").hidden) showHome(); }, 4000);
+  if (lib.some(homeBusy)) homeTick = setTimeout(refreshHome, 4000);
+}
+/* while papers translate in the background, update only their status chips (a full redraw flickers the thumbnails) */
+const homeCards = new Map(); let homeTick = 0;
+const homeBusy = p => ["queued", "analyzing", "glossary", "translating", "building"].includes(p.status);
+function homeStatus(p) {
+  const pct = p.progress?.total ? Math.round(p.progress.done / p.progress.total * 100) : 0;
+  return p.status === "done" ? h("span", { class: "st done" }, "번역 완료") : p.status === "error" ? h("span", { class: "st err" }, "중단됨")
+    : h("span", { class: "st run" }, homeBusy(p) ? `번역 중 ${pct}%` : "대기");
+}
+async function refreshHome() {
+  if (app.pid || $("#home").hidden) return;
+  try { app.st = await api.get("/api/state"); } catch (e) { homeTick = setTimeout(refreshHome, 4000); return; }
+  if (app.pid || $("#home").hidden) return;
+  const lib = app.st.library;
+  // a paper was added/removed or finished (its thumbnail changes): redraw the whole list once
+  if (lib.length !== homeCards.size || lib.some(p => !homeCards.has(p.id) || (p.status !== homeCards.get(p.id).status && p.status === "done"))) return showHome();
+  for (const p of lib) { const c = homeCards.get(p.id), st = homeStatus(p); c.st.replaceWith(st); c.st = st; c.status = p.status; }
+  if (lib.some(homeBusy)) homeTick = setTimeout(refreshHome, 4000);
 }
 async function openFile() {
   if (app.st?.app) {
@@ -1133,20 +1272,49 @@ async function uploadFile(f) {
     const j = await r.json(); if (!r.ok) throw new Error(j.error); openPaper(j.id);
   } catch (e) { toast(e.message, "err"); }
 }
+/* the paper's pages and paragraphs, as the server has them now (also used when analysis of a new file finishes) */
+function applyState(st) {
+  app.paper = st; app.units = new Map(st.units.map(u => [u.id, u])); app.order = st.units.map(u => u.id); app._anchors = null;
+  app.pageRev = Object.fromEntries(Object.entries(st.meta.page_rev || {}).map(([k, v]) => [k, v]));
+  app.rev = st.meta.rev ?? 0; app.status = st.meta.status;
+  setTitle();
+  Viewers.en.load(); Viewers.ko.load(); Reader.render();
+}
+function analyzingText() {
+  const s = app.paper?.meta?.step;
+  return s || (app.status === "queued" ? "번역을 준비하는 중…" : "논문 구조를 분석하는 중… 끝나면 원문과 번역 화면이 바로 나타나요.");
+}
 async function openPaper(id) {
   let st;
   try { st = await api.get(`/api/p/${id}`); } catch (e) { return toast(e.message, "err"); }
   $("#home").hidden = true;
-  app.pid = id; app.paper = st; app.units = new Map(st.units.map(u => [u.id, u])); app.order = st.units.map(u => u.id); app._anchors = null;
-  app.pageRev = Object.fromEntries(Object.entries(st.meta.page_rev || {}).map(([k, v]) => [k, v]));
-  app.rev = st.meta.rev ?? 0; app.status = st.meta.status;
+  app.pid = id;
   app.marks = (st.notes && st.notes.marks) || [];
   app.sel = { ids: [], text: "", from: null, precise: {} }; FindState.hits = []; Reader.q.value = ""; Reader.cnt.textContent = "";
-  setTitle();
-  Viewers.en.load(); Viewers.ko.load(); Reader.render();
-  Chat.rev = -1; Chat.items = []; Chat.poll();
+  applyState(st);
+  Chat.unlisten(); Chat.rev = -1; Chat.gen = 0; Chat.items = []; Chat.nodes = []; Chat.stick = true; Chat.poll();
   Poll.kick();
   store.set("last", id);
+}
+
+/* ================================================================== new version notice */
+function openExternal(url) {
+  if (app.st?.app) api.post("/api/openurl", { url }).catch(e => toast(e.message, "err"));
+  else window.open(url, "_blank", "noopener");
+}
+async function checkUpdate() {
+  let r;
+  try { r = await api.get("/api/update"); } catch (e) { return; }
+  const b = $("#updBtn");
+  if (!r.newer || store.get("skipUpdate", "") === r.latest) { b.hidden = true; return; }
+  b.hidden = false; b.innerHTML = ic("redo") + `새 버전 ${esc(r.latest)}`; b.title = `지금 ${r.current} · 새 버전 ${r.latest}`;
+  const notes = (r.notes || "").replace(/[#*`>_]/g, "").split(/\r?\n/).map(s => s.trim()).filter(s => s && !/https?:\/\/|^full changelog/i.test(s)).slice(0, 4).join(" · ");
+  b.onclick = () => menu(b, [
+    { head: `한페이퍼 ${r.latest}이(가) 나왔습니다 (지금 ${r.current})` },
+    ...(notes ? [{ head: notes.slice(0, 220) }] : []),
+    { label: "다운로드 페이지 열기", icon: "open", fn: () => openExternal(r.url) },
+    { label: "이 버전은 알리지 않기", icon: "x", fn: () => { store.set("skipUpdate", r.latest); b.hidden = true; } },
+  ]);
 }
 
 /* ================================================================== boot */
@@ -1172,6 +1340,7 @@ async function boot() {
     else if (e.key === "Escape" && !document.querySelector(".scrim")) { if (app.sel.ids.length) selectUnits([], null); hideSelbar(); }
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => applyTheme(store.get("theme", "system")));
+  setTimeout(checkUpdate, 2500); setInterval(checkUpdate, 6 * 3600 * 1000);
   const last = store.get("last", null);
   if (last && app.st.library.some(p => p.id === last)) openPaper(last); else showHome();
 }

@@ -215,6 +215,10 @@ def _api_complete(system, user, model, effort):
 def _api_stream(system, messages, model, effort, web, stop):
     import anthropic
     tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 5}] if web else None
+    if len(messages) > 1:
+        # a second cache breakpoint on the newest question: the next question re-reads the whole conversation from cache too
+        messages = messages[:-1] + [{"role": messages[-1]["role"],
+                                     "content": [{"type": "text", "text": messages[-1]["content"], "cache_control": {"type": "ephemeral"}}]}]
     try:
         with _api_stream_call(model, system, messages, effort, 32000, tools) as s:
             for ev in s:
