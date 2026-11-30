@@ -80,7 +80,7 @@ def clean_geo(units, geo):
         if kinds.get(uid) == "equation" or len(rs) < 2:
             continue
         hs = sorted(r[4] - r[2] for r in rs)
-        med = hs[len(hs) // 2]
+        med = hs[(len(hs) - 1) // 2]                # lower median: with a line and a picture box, the line
         lim = max(3 * med, 28)
         keep = [r for r in rs if r[4] - r[2] <= lim]
         if keep:
@@ -217,20 +217,33 @@ def tex_prepare(p, report):
                     continue
                 hint += [x[1:] for x in st.lines.get((tag, ln), ()) if x[0] == pg]
         up = r["kind"] != "table"
+        hb = None
         if hint:
             hb = _union(hint)
             up = (hb[1] + hb[3]) / 2 < (cb[1] + cb[3]) / 2
         others = [x[1:] for u in units if u["id"] not in caps for x in u["geo"]["en"] if x[0] == pg]
-        bb = _float_box(en_doc[pg], cb, up, others)
+        bb = _float_box(en_doc[pg], cb, up, others, hb)
         if bb:
             figures.append({"page": pg, "bbox": [round(v, 2) for v in bb], "caption": caps[0], "kind": r["kind"]})
     en_doc.close()
-    preamble = text[:re.search(r"\\begin\s*\{document\}", text).start()]
+    for f in figures:                              # a picture found by searching up from its caption stops at a table above it
+        for t in figures:
+            if t is f or t["page"] != f["page"] or f["kind"] != "figure" or t["kind"] == "figure":
+                continue
+            a, b = f["bbox"], t["bbox"]
+            if min(a[3], b[3]) - max(a[1], b[1]) <= 0 or min(a[2], b[2]) - max(a[0], b[0]) <= 0:
+                continue
+            if (b[1] + b[3]) / 2 < (a[1] + a[3]) / 2:
+                a[1] = max(a[1], b[3] + 1)
+            else:
+                a[3] = min(a[3], b[1] - 1)
+    figures = [f for f in figures if f["bbox"][3] - f["bbox"][1] >= 6]
+    preamble =text[:re.search(r"\\begin\s*\{document\}", text).start()]
     return {"pages": _pages(p.pdf), "units": units, "figures": figures, "tables": [], "equations": equations,
             "body_size": _body_size(p.pdf), "macros": L.macros(preamble), "source": "tex", "main": rel}
 
 
-def _float_box(page, cb, up, others):
+def _float_box(page, cb, up, others, hint=None):
     """The picture of a float: from its caption up (or down) to the nearest body text in the caption's column,
     tightened to the drawings, images and text actually there."""
     W, H = page.rect.width, page.rect.height
@@ -246,6 +259,10 @@ def _float_box(page, cb, up, others):
     else:
         lim = min([o[1] for o in others if overlaps(o) and o[1] >= cb[3] - 1] + [H * 0.96])
         box = pymupdf.Rect(0, cb[3] + 1, W, lim - 1)
+    # where SyncTeX put the float's own lines (table rows, the graphic): a picture-less gap or another float
+    # between the caption and the next body text is not part of it
+    if hint and hint[3] - hint[1] > 6:
+        box = pymupdf.Rect(box.x0, max(box.y0, hint[1] - 8), box.x1, min(box.y1, hint[3] + 8))
     if box.height < 6:
         return None
     col = pymupdf.Rect(x0 - 40, box.y0, x1 + 40, box.y1)       # stay near the caption's column
@@ -260,7 +277,7 @@ def _float_box(page, cb, up, others):
             parts.append(rr & box)
     for bl in page.get_text("blocks"):
         rr = pymupdf.Rect(bl[:4])
-        if rr.intersects(col) and box.contains(rr):
+        if rr.intersects(col) and box.contains(rr) and rr.x0 >= col.x0 and rr.x1 <= col.x1:   # not the next column's text
             parts.append(rr)
     parts = [q for q in parts if not q.is_empty and q.width > 0.5 and q.height > 0.5]
     if not parts:

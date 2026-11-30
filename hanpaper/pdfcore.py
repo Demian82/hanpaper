@@ -216,6 +216,73 @@ def _tables(page):
     return out
 
 
+TABLE_CAP = re.compile(r"^\s*(table|tab\.)\s*([0-9]+|[IVXL]+)\b", re.I)
+
+
+def _rule_tables(blocks, rules, H):
+    """Tables drawn with horizontal rules only (booktabs / IEEE style), which find_tables() does not see:
+    a 'Table n' caption just above the first rule (or just below the last one), more rules of the same width,
+    and the rows between them. The table ends at the last such rule before any other caption."""
+    caps = [u for u in blocks if CAPTION.match(u.lines[0].text)]
+    out = []
+
+    def xov(a, b):
+        return min(a.x1, b.x1) - max(a.x0, b.x0)
+
+    for c in caps:
+        if not TABLE_CAP.match(c.lines[0].text):
+            continue
+        cb = c.bbox
+        for down in (True, False):
+            near = [r for r in rules if xov(r, cb) > 0.3 * min(r.width, cb.width) and
+                    (0 <= r.y0 - cb.y1 < 60 if down else 0 <= cb.y0 - r.y1 < 60)]
+            if not near:
+                continue
+            first = min(near, key=lambda r: r.y0) if down else max(near, key=lambda r: r.y0)
+            same = sorted((r for r in rules if abs(r.x0 - first.x0) < 8 and abs(r.x1 - first.x1) < 8 and
+                           (r.y0 > first.y0 + 2 if down else r.y0 < first.y0 - 2)), key=lambda r: r.y0, reverse=not down)
+            end = None
+            for r in same:
+                lo, hi = (first.y1, r.y0) if down else (r.y1, first.y0)
+                if hi - lo > H * 0.75:
+                    break
+                between = [o for o in blocks if o is not c and o.bbox.y0 >= lo - 2 and o.bbox.y1 <= hi + 2 and xov(o.bbox, first) > 0]
+                # another caption, or running prose (a long block across the whole width), means the table ended before
+                if any(CAPTION.match(o.lines[0].text) for o in between) or \
+                        any(len(o.lines) >= 3 and o.bbox.width > first.width * 0.9 and len(WORD.findall(" ".join(ln.text for ln in o.lines))) >= 30
+                            and not _tabular(o.lines) for o in between):
+                    break
+                end = r
+            if end is not None:
+                out.append(pymupdf.Rect(min(first.x0, end.x0), min(first.y0, end.y0), max(first.x1, end.x1), max(first.y1, end.y1)))
+                break
+    return out
+
+
+def _side_by_side(tables, pages):
+    """One table whose columns sit far apart is found as several pieces on the same rows: join them."""
+    changed = True
+    while changed:
+        changed = False
+        for i, a in enumerate(tables):
+            for b in tables[i + 1:]:
+                if a["page"] != b["page"]:
+                    continue
+                ra, rb = pymupdf.Rect(a["bbox"]), pymupdf.Rect(b["bbox"])
+                W = pages[a["page"]]["w"]
+                yov = min(ra.y1, rb.y1) - max(ra.y0, rb.y0)
+                gap = max(rb.x0 - ra.x1, ra.x0 - rb.x1)
+                if yov > 0.6 * min(ra.height, rb.height) and gap < 60 and _span_of(list(ra), W, 0.6) == _span_of(list(rb), W, 0.6):
+                    a["bbox"] = [round(x, 2) for x in (ra | rb)]
+                    a["units"] += [x for x in b["units"] if x not in a["units"]]
+                    tables.remove(b)
+                    changed = True
+                    break
+            if changed:
+                break
+    return tables
+
+
 def _tabular(lines):
     """A text block laid out as a grid: several visual rows hold more than one line side by side."""
     rows = {}
@@ -223,6 +290,12 @@ def _tabular(lines):
         rows.setdefault(round(ln.base), []).append(ln)
     # a list item ("1)" + text, "•" + text) is not a table row
     rows = {k: [ln for ln in v if not LIST_MARK.match(ln.text)] for k, v in rows.items()}
+    # widely justified prose can come out one word per piece: words a space apart, not columns apart
+    split = [sorted(v, key=lambda ln: ln.bbox.x0) for v in rows.values() if len(v) >= 2]
+    wordy = [v for v in split if len(WORD.findall(" ".join(ln.text for ln in v))) >= 3 and
+             all(b.bbox.x0 - a.bbox.x1 < max(a.size, 6) for a, b in zip(v, v[1:]))]
+    if split and len(wordy) >= 0.8 * len(split):
+        return False
     rows = {k: len(v) for k, v in rows.items() if v}
     if not rows:
         return False
@@ -234,7 +307,7 @@ def _tabular(lines):
 def analyze(pdf_path):
     doc = pymupdf.open(pdf_path)
     pages, units = [], []
-    rawfigs, rules = {}, {}
+    rawfigs, rules, tregs, ruledregs = {}, {}, {}, {}
     dicts = [pg.get_text("dict", flags=_flags()) for pg in doc]
     sizes = Counter()
     for d in dicts:
@@ -264,7 +337,20 @@ def analyze(pdf_path):
             for grp in _split_heads(lines):
                 blocks.append(Unit(pno, grp))
         tabs = _tables(page)
+        rules[pno] = _hrules(page)
+        ruled = [r for r in _rule_tables(blocks, rules[pno], H)
+                 if not any((r & t).get_area() > 0.5 * min(r.get_area(), t.get_area()) for t in tabs)]
+        tabs += ruled
+        ruledregs[pno] = ruled
+        tregs[pno] = tabs
         figs = [f for f in _figures(page, W, H) if not any(_contains(t, f, 6) or (f & t).get_area() > 0.5 * f.get_area() for t in tabs)]
+        for f in figs:                                 # a drawing cluster that runs into a table above or below it stops at the table
+            for t in ruled:
+                if not (f & t).is_empty and t.width > f.width * 0.5:
+                    if t.y0 <= f.y0 + 5 and t.y1 < f.y1:
+                        f.y0 = t.y1 + 1
+                    elif t.y1 >= f.y1 - 5 and t.y0 > f.y0:
+                        f.y1 = t.y0 - 1
 
         # 1) table text -> one unit per line (a cell); figure text -> kept, never translated
         rest = []
@@ -361,7 +447,6 @@ def analyze(pdf_path):
                 merged.remove(a)
         units.extend(merged)
         rawfigs[pno] = figs
-        rules[pno] = _hrules(page)
     body = _body_size(units)
     _classify(units, pages, body)
     out_units = []
@@ -382,7 +467,7 @@ def analyze(pdf_path):
             "align": _align(u, st), "indent": _indent(u, st), "src": h, "text": plain(h), "ko": None,
             "nlines": n,
         })
-    figures = _figure_regions(out_units, rawfigs, pages, body)
+    figures = _figure_regions(out_units, rawfigs, pages, body, ruledregs)
     figures += _algorithm_regions(out_units, rules, pages, body)
     figures += _code_regions(out_units, pages, body, figures)
     figures.sort(key=lambda f: (f["page"], f["bbox"][1], f["bbox"][0]))
@@ -391,6 +476,15 @@ def analyze(pdf_path):
     tables = []
     for pno in range(len(pages)):
         cells = [u for u in out_units if u["page"] == pno and u["kind"] == "table"]
+        for r in tregs.get(pno, []):                   # a known table region holds its cells, however far apart the columns are
+            ids = [u["id"] for u in cells if _contains(r, pymupdf.Rect(u["bbox"]), 2)]
+            if len(ids) >= 2:
+                box = pymupdf.Rect(r)
+                for u in cells:
+                    if u["id"] in ids:
+                        box |= pymupdf.Rect(u["bbox"])
+                tables.append({"page": pno, "bbox": [round(x, 2) for x in box], "units": ids})
+                cells = [u for u in cells if u["id"] not in ids]
         for r in _merge_rects([pymupdf.Rect(u["bbox"]) for u in cells], pad=14):
             ids = [u["id"] for u in cells if _contains(r, pymupdf.Rect(u["bbox"]), 1)]
             if len(ids) >= 4:
@@ -399,6 +493,7 @@ def analyze(pdf_path):
                 for u in cells:
                     if u["id"] in ids and u["translate"]:
                         u["kind"] = "para" if u["size"] >= body * 0.9 else "note"
+    tables = _side_by_side(tables, pages)
     for t in tables:                                   # caption of a table: the caption unit right above or below it
         r = pymupdf.Rect(t["bbox"])
         caps = [u for u in out_units if u["page"] == t["page"] and u["kind"] == "caption" and u.get("figure") is None
@@ -453,7 +548,7 @@ def _inside(r, u, pad=3, frac=0.75):
     return not i.is_empty and i.get_area() >= frac * max(b.get_area(), 1e-6)
 
 
-def _figure_regions(units, rawfigs, pages, body):
+def _figure_regions(units, rawfigs, pages, body, stops=None):
     """Pictures: drawing/image clusters, grown to everything between a figure caption and the body text above it.
     All text inside (axis labels, boxes, legends) belongs to the picture: never translated, never read as body text."""
     out = []
@@ -469,6 +564,8 @@ def _figure_regions(units, rawfigs, pages, body):
             sx0, sx1 = (0.0, W) if wide else _span_of(c["bbox"], W)
             above = [u["bbox"][3] for u in us if u is not c and _paraish(u, body) and u["bbox"][3] <= cy0 + 1
                      and u["bbox"][0] < sx1 and u["bbox"][2] > sx0 and not any(_inside(f, u, 2) for f in figs)]
+            # a rule-drawn table above the figure is not part of it either
+            above += [r.y1 for r in (stops or {}).get(pno, []) if r.y1 <= cy0 + 1 and r.x0 < sx1 and r.x1 > sx0]
             top = max(above, default=H * 0.06)
             zone = pymupdf.Rect(sx0, top, sx1, cy0)
             if zone.height < 12:
@@ -788,7 +885,10 @@ def _classify(units, pages, body):
         if ALGO_CAP.match(txt) and len(u.lines) <= 3:
             u.kind = "caption"
             continue
-        if eqno or brace or math_n / tot > 0.35 or (len(words) < 3 and math_n > 0) or letters / tot < 0.3:
+        # running prose with inline math is still a paragraph: an accent like q̂ leaves a variation selector (U+FE0x)
+        # in the text, and a sentence may end in an equation number
+        prose = len(words) >= 15 and letters / tot >= 0.5
+        if not prose and (eqno or brace or math_n / tot > 0.35 or (len(words) < 3 and math_n > 0) or letters / tot < 0.3):
             u.kind, u.translate = "equation", False
             continue
         if CAPTION.match(txt):
