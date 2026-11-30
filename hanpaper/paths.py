@@ -5,7 +5,7 @@ import sys
 
 APP_NAME = "한페이퍼"
 APP_ID = "Hanpaper"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 FROZEN = bool(getattr(sys, "frozen", False))
 WIN = sys.platform == "win32"
 MAC = sys.platform == "darwin"
