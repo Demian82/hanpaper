@@ -312,7 +312,7 @@ class H(BaseHTTPRequestHandler):
 def _pub(u):
     out = {k: u.get(k) for k in ("id", "page", "kind", "translate", "bbox", "text", "ko", "err")}
     if u.get("ko"):
-        out["ko_html"] = pdfcore._clean_ko(u["ko"])
+        out["ko_html"] = pdfcore.ko_html(u)
         out["ko"] = pdfcore.plain(u["ko"])
     return out
 

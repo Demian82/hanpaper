@@ -228,7 +228,7 @@ class Paper:
                 out["ko_src"] = u["ko"]
                 out["ko"] = sources.plain_ko(self, u)
         elif u.get("ko"):
-            out["ko_html"] = pdfcore._clean_ko(u["ko"])
+            out["ko_html"] = pdfcore.ko_html(u)
             out["ko"] = pdfcore.plain(u["ko"])
         return out
 

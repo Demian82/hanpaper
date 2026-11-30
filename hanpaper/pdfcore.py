@@ -27,6 +27,9 @@ ALGO_CAP = re.compile(r"^\s*(algorithm|alg\.|procedure|pseudocode)\s*\d+(?!\d)",
 FIG_CAP = re.compile(r"^\s*(fig\.?|figure)\s*\d+", re.I)
 MONO_FONT = re.compile(r"Courier|Mono|CMTT|SFTT|Consol|Inconsolata|Menlo|Typewriter|txtt|LMMono|Source ?Code|Fira ?Code|DejaVuSansM", re.I)
 LIST_MARK = re.compile(r"^\s*(\(?\d{1,2}[).]|\(?[a-z][).]|\(?[ivx]{1,4}[).]|[•●▪◦■□\-–—*])\s*$", re.I)
+LIST_START = re.compile(r"^\s*([•●▪◦■]|\(?\d{1,2}[.)]|\([a-z]\)|[a-z]\))(\s|$)")
+THEOREM = re.compile(r"^\s*(proposition|theorem|lemma|corollary|proof|definition|remark|assumption|claim|conjecture|example)"
+                     r"(\s+\d+(\.\d+)*|\s*\(|\s*[.:])", re.I)   # a theorem-like statement is sentences, math inside
 EQNO = re.compile(r"^\s*\(\s*\d{1,3}[a-z]?\s*\)\s*$")
 URLISH = re.compile(r"^\s*(\S+@\S+|https?://\S+|www\.\S+|doi:\s*\S+|arxiv:\s*\S+)\s*$", re.I)
 
@@ -564,6 +567,9 @@ def _figure_regions(units, rawfigs, pages, body, stops=None):
             sx0, sx1 = (0.0, W) if wide else _span_of(c["bbox"], W)
             above = [u["bbox"][3] for u in us if u is not c and _paraish(u, body) and u["bbox"][3] <= cy0 + 1
                      and u["bbox"][0] < sx1 and u["bbox"][2] > sx0 and not any(_inside(f, u, 2) for f in figs)]
+            # nor another figure's (or table's) caption: the picture above it belongs to that caption
+            above += [u["bbox"][3] for u in us if u is not c and u["kind"] == "caption" and u["bbox"][3] <= cy0 + 1
+                      and u["bbox"][0] < sx1 and u["bbox"][2] > sx0]
             # a rule-drawn table above the figure is not part of it either
             above += [r.y1 for r in (stops or {}).get(pno, []) if r.y1 <= cy0 + 1 and r.x0 < sx1 and r.x1 > sx0]
             top = max(above, default=H * 0.06)
@@ -769,8 +775,20 @@ def _split_heads(lines):
     rwidth = lambda r: max(x.bbox.x1 for x in r) - min(x.bbox.x0 for x in r)
     rstyle = lambda r: _line_style(max(r, key=lambda x: len(x.text)))
     width = max(ln.bbox.x1 for ln in lines) - min(ln.bbox.x0 for ln in lines)
+    # a list with hanging indent ("• text" / "1. text" at the left edge, wrapped lines indented): one group per item,
+    # so each item keeps its own line in the translation. A wrapped prose line that happens to begin "2) ..." has
+    # no indented lines around it and stays in its paragraph.
+    rx0 = lambda r: min(x.bbox.x0 for x in r)
+    left = min(rx0(r) for r in rows)
+    items = [r for r in rows if rx0(r) <= left + 2 and LIST_START.match(rtext(r))]
+    rest = [r for r in rows if not any(r is i for i in items)]
+    hanging = len(items) >= 2 and rest and sum(1 for r in rest if rx0(r) >= left + 4) >= 0.6 * len(rest)
     groups, cur = [], [rows[0]]
     for prev, row in zip(rows, rows[1:]):
+        if hanging and any(row is i for i in items):
+            groups.append(cur)
+            cur = [row]
+            continue
         if len(cur) == 1 and EQNO.match(rtext(cur[0])):                    # an equation number stored above "where ..."
             groups.append(cur)
             cur = [row]
@@ -881,13 +899,14 @@ def _classify(units, pages, body):
             u.kind, u.translate = "other", False
             continue
         eqno = bool(re.search(r"\(\s*\d{1,3}[a-z]?\s*\)\s*$", txt)) and (math_n > 0 or "=" in txt) and len(u.lines) <= 4
-        brace = (txt[:1] in "{[" and math_n > 0) or any(0xFE00 <= ord(c) <= 0xFE0F for c in txt)   # cases / big delimiters
+        # cases / big delimiters; an accent's variation selector (U+FE0x) only counts when there is hardly any text
+        brace = (txt[:1] in "{[" and math_n > 0) or (len(words) < 6 and any(0xFE00 <= ord(c) <= 0xFE0F for c in txt))
         if ALGO_CAP.match(txt) and len(u.lines) <= 3:
             u.kind = "caption"
             continue
         # running prose with inline math is still a paragraph: an accent like q̂ leaves a variation selector (U+FE0x)
         # in the text, and a sentence may end in an equation number
-        prose = len(words) >= 15 and letters / tot >= 0.5
+        prose = (len(words) >= 15 and letters / tot >= 0.5) or bool(THEOREM.match(txt))
         if not prose and (eqno or brace or math_n / tot > 0.35 or (len(words) < 3 and math_n > 0) or letters / tot < 0.3):
             u.kind, u.translate = "equation", False
             continue
@@ -946,6 +965,8 @@ def _indent(u, st):
     if len(u.lines) < 2:
         return 0
     d = u.lines[0].bbox.x0 - min(ln.bbox.x0 for ln in u.lines[1:])
+    if -st["size"] * 4 < d < -st["size"] * 0.5 and LIST_START.match(u.lines[0].text):
+        return round(d, 1)                             # hanging indent of a list item (negative)
     return round(d, 1) if st["size"] * 0.5 < d < st["size"] * 4 else 0
 
 
@@ -954,23 +975,30 @@ def _attach_captions(units, figures, pages):
     for i, f in enumerate(figures):                    # algorithm boxes already know their caption
         if f.get("caption") in ids:
             ids[f["caption"]]["figure"] = i
+    # every (caption, picture) pair with a cost; a figure caption normally sits below its picture, so a picture
+    # below the caption costs extra. Pairs are taken cheapest first, one caption per picture.
+    pairs = []
     for u in units:
         if u["kind"] != "caption" or "figure" in u or not FIG_CAP.match(u["text"]):
             continue
         r = pymupdf.Rect(u["bbox"])
-        best, bd = None, 1e9
         for i, f in enumerate(figures):
             if f["page"] != u["page"] or f.get("kind") != "figure" or f.get("caption"):
                 continue
             fr = pymupdf.Rect(f["bbox"])
             if fr.x1 < r.x0 - 20 or fr.x0 > r.x1 + 20:
                 continue
-            dist = min(abs(r.y0 - fr.y1), abs(fr.y0 - r.y1))
-            if dist < bd:
-                best, bd = i, dist
-        if best is not None and bd < 80:
-            u["figure"] = best
-            figures[best].setdefault("caption", u["id"])
+            below = r.y0 - fr.y1                       # caption under the picture
+            above = fr.y0 - r.y1                       # caption over the picture
+            cost = abs(below) if below >= -6 else abs(above) + 30
+            if cost < 80:
+                pairs.append((cost, u["id"], i))
+    for cost, uid, i in sorted(pairs):
+        u = ids[uid]
+        if "figure" in u or figures[i].get("caption"):
+            continue
+        u["figure"] = i
+        figures[i]["caption"] = uid
 
 
 # ---------------------------------------------------------------------------------------------------- rendering
@@ -1005,13 +1033,24 @@ def _clean_ko(h):
     return h
 
 
+def ko_html(u):
+    """The Korean of a unit as HTML; a list item keeps its marker ("•", "1.") even if the translation dropped it."""
+    h = _clean_ko(u.get("ko"))
+    m = LIST_START.match(u.get("text") or "")
+    if m and h and not LIST_START.match(plain(h)):
+        h = m.group(1) + " " + h
+    return h
+
+
 def unit_css(u, scale=1.0):
     fam = ("ksans" if u.get("sans") else "kserif") + ", kmath"
     sz = u["size"] * scale
     lh = max(1.05, min(u.get("lh") or 1.2, 1.9))
+    ind = u.get("indent") or 0
+    hang = f"padding-left: {-ind}pt; " if ind < 0 else ""             # hanging indent: wrapped lines under the text, not the marker
     return (CSS_FONTS + f"* {{font-family: {fam}; font-size: {sz:.2f}pt; line-height: {lh:.3f}; color: {u.get('color') or '#000'}; "
-            f"margin: 0; padding: 0;}} body {{text-align: {u.get('align') or 'left'}; "
-            f"text-indent: {u.get('indent') or 0}pt; font-weight: {'bold' if u.get('bold') else 'normal'}; "
+            f"margin: 0; padding: 0;}} body {{text-align: {u.get('align') or 'left'}; {hang}"
+            f"text-indent: {ind}pt; font-weight: {'bold' if u.get('bold') else 'normal'}; "
             "font-style: normal;} sub, sup {font-size: 70%;}")
 
 
@@ -1072,7 +1111,7 @@ def _beside(b, pics):
 def place(page, u, others=(), pics=()):
     """Set u's Korean text into its box at the original size if at all possible. Order: own box, own box grown
     into free space, then (only then) a smaller font. Never over a picture. Returns the scale used (1 = original)."""
-    body = _clean_ko(u["ko"])
+    body = ko_html(u)
     css = unit_css(u)
     b = _beside(pymupdf.Rect(u["bbox"]), pics)
     own = pymupdf.Rect(b.x0, b.y0 - u["size"] * 0.08, b.x1 + 0.5 + (2 if u["kind"] == "table" else 0), b.y1 + u["size"] * 0.25)
