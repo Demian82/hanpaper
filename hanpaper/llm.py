@@ -8,7 +8,6 @@ stream() for the chat agent (yields text deltas).
 """
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -31,8 +30,11 @@ class LLMError(Exception):
 
 def _env():
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY")}
-    if paths.MAC:                                     # GUI apps on macOS start with a bare PATH; node may be needed
-        env["PATH"] = ":".join([env.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")])
+    if not paths.WIN:                                 # GUI apps on macOS/Linux often start with a bare PATH; node may be needed
+        cur = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        extra = [d for d in paths.cli_dirs() if os.path.isdir(d) and d not in cur]
+        if extra:
+            env["PATH"] = os.pathsep.join(cur + extra)
     return env
 
 
@@ -237,13 +239,7 @@ def _api_stream(system, messages, model, effort, web, stop):
 
 # ------------------------------------------------------------------------------------------------ OpenAI: Codex CLI
 def _codex_exe():
-    found = shutil.which("codex")
-    if found:
-        return found
-    home = os.path.expanduser("~")
-    cands = [os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"), os.path.join(home, ".local", "bin", "codex"),
-             "/opt/homebrew/bin/codex", "/usr/local/bin/codex", os.path.join(home, ".npm-global", "bin", "codex")]
-    return next((c for c in cands if os.path.isfile(c)), None)
+    return paths.find_cli("codex", ("codex.cmd", "codex.exe"))
 
 
 def codex_models():

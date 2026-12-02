@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Hanpaper
+Name[ko]=한페이퍼
+Comment=Layout-preserving English-to-Korean paper translator
+Comment[ko]=영어 논문을 레이아웃 그대로 한국어로 번역
+Exec=Hanpaper
+Icon=hanpaper
+Terminal=false
+Categories=Education;Office;Science;
+StartupWMClass=Hanpaper
+MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;
