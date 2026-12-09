@@ -466,7 +466,8 @@ def ensure_tectonic(report=None):
             arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
             asset = f"tectonic-{TECTONIC_VER}-{arch}-apple-darwin.tar.gz"
         else:
-            asset = f"tectonic-{TECTONIC_VER}-x86_64-unknown-linux-musl.tar.gz"
+            arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+            asset = f"tectonic-{TECTONIC_VER}-{arch}-unknown-linux-musl.tar.gz"
         url = f"https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40{TECTONIC_VER}/{asset}"
         if report:
             report("TeX 엔진(Tectonic)을 내려받는 중… (처음 한 번)")

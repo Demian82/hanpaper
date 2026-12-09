@@ -1,4 +1,5 @@
-"""Hanpaper (한페이퍼) desktop app: the local server in a native window (Edge WebView2 on Windows, WKWebView on macOS).
+"""Hanpaper (한페이퍼) desktop app: the local server in a native window (Edge WebView2 on Windows, WKWebView on macOS,
+WebKitGTK on Linux).
 
   python hanpaper/app.py        from source
   Hanpaper.exe / Hanpaper.app      installed
@@ -7,6 +8,7 @@ One instance per user: starting it again brings the open window to the front.
 """
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import threading
@@ -84,7 +86,16 @@ def _system_dark():
             return "Dark" in r.stdout
         except Exception:  # noqa: BLE001
             return False
-    return False
+    try:  # GNOME-style setting, also what the xdg portal and most Wayland desktops follow
+        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                           capture_output=True, text=True, timeout=2)
+        if "dark" in r.stdout:
+            return True
+        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                           capture_output=True, text=True, timeout=2)
+        return "dark" in r.stdout.lower()
+    except Exception:  # noqa: BLE001
+        return "dark" in os.environ.get("GTK_THEME", "").lower()
 
 
 def reveal(path):
@@ -94,14 +105,44 @@ def reveal(path):
         elif paths.MAC:
             subprocess.Popen(["open", "-R", path])
         else:
+            # the file manager selects the file (FileManager1 over D-Bus); without one, just open the folder
+            uri = pathlib.Path(os.path.abspath(path)).as_uri()
+            r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                                "--object-path", "/org/freedesktop/FileManager1",
+                                "--method", "org.freedesktop.FileManager1.ShowItems", f"['{uri}']", ""],
+                               capture_output=True, timeout=5)
+            if r.returncode != 0:
+                subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except (OSError, subprocess.TimeoutExpired):
+        try:
             subprocess.Popen(["xdg-open", os.path.dirname(path)])
-    except OSError:
-        pass
+        except OSError:
+            pass
+
+
+def _documents():
+    """The Documents folder; on Linux it can be localized (e.g. ~/문서), so ask xdg-user-dir."""
+    if not (paths.WIN or paths.MAC):
+        try:
+            r = subprocess.run(["xdg-user-dir", "DOCUMENTS"], capture_output=True, text=True, timeout=2)
+            d = r.stdout.strip()
+            if d and os.path.isdir(d) and os.path.realpath(d) != os.path.realpath(os.path.expanduser("~")):
+                return d
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
 
 
 def main():
     if _already_running():
         return
+    if not (paths.WIN or paths.MAC):
+        try:  # the Wayland app id / X11 class, so the .desktop file and window rules can match "hanpaper"
+            from gi.repository import GLib
+            GLib.set_prgname("hanpaper")
+            GLib.set_application_name(paths.APP_NAME)
+        except Exception:  # noqa: BLE001
+            pass
     import webview
     import server
 
@@ -120,15 +161,18 @@ def main():
         maximized=bool(geo.get("max")), min_size=(1100, 680), text_select=True,
         background_color="#17181b" if dark else "#f5f5f2")
 
+    fd = getattr(webview, "FileDialog", None)          # newer pywebview; the *_DIALOG constants are deprecated
+    _OPEN, _SAVE = (fd.OPEN, fd.SAVE) if fd else (webview.OPEN_DIALOG, webview.SAVE_DIALOG)
+
     def pick():
-        r = window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=False, file_types=("논문 파일 (*.pdf;*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex;*.docx)", "PDF (*.pdf)", "LaTeX 소스 (*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex)", "Word (*.docx)", "모든 파일 (*.*)"))
+        r = window.create_file_dialog(_OPEN, allow_multiple=False, file_types=("논문 파일 (*.pdf;*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex;*.docx)", "PDF (*.pdf)", "LaTeX 소스 (*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex)", "Word (*.docx)", "모든 파일 (*.*)"))
         return os.path.normpath(r[0]) if r else ""
 
     def save(name):
-        start = os.path.join(os.path.expanduser("~"), "Documents")
+        start = _documents()
         ext = os.path.splitext(name)[1].lower() or ".pdf"
         label = {".pdf": "PDF (*.pdf)", ".zip": "LaTeX 소스 압축 (*.zip)", ".docx": "Word (*.docx)", ".md": "Markdown (*.md)"}.get(ext, f"(*{ext})")
-        r = window.create_file_dialog(webview.SAVE_DIALOG, directory=start if os.path.isdir(start) else "", save_filename=name,
+        r = window.create_file_dialog(_SAVE, directory=start if os.path.isdir(start) else "", save_filename=name,
                                       file_types=(label,))
         if not r:
             return ""
@@ -152,17 +196,29 @@ def main():
     server.HOOKS.update(app=True, pick=pick, save=save, focus=focus, reveal=reveal, theme=lambda d, c: _caption(bool(d), c))
 
     maxed = {"on": bool(geo.get("max"))}
+    # Size and position are recorded as they change: on GTK, closing handlers run on the GUI thread, where
+    # reading window.width / window.x waits for that same thread and the window never closes.
+    last = {}
+
+    def on_resized(w, h):
+        if not maxed["on"]:
+            last.update(w=w, h=h)
+
+    def on_moved(x, y):
+        if not maxed["on"]:
+            last.update(x=x, y=y)
 
     def on_closing():
         try:
             st = dict(geo, max=maxed["on"])
-            if not maxed["on"]:
-                st.update(w=window.width, h=window.height, x=window.x, y=window.y)
+            st.update(last)
             json.dump(st, open(WINSTATE, "w", encoding="utf-8"))
         except Exception:  # noqa: BLE001
             pass
         return True
 
+    window.events.resized += on_resized
+    window.events.moved += on_moved
     window.events.maximized += lambda *a: maxed.update(on=True)
     window.events.restored += lambda *a: maxed.update(on=False)
     window.events.closing += on_closing
