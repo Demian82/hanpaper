@@ -29,8 +29,12 @@ python3 -c 'import gi; gi.require_version("WebKit2", "4.1")' 2>/dev/null || {
     exit 1
 }
 
-# system site packages so the venv sees PyGObject (gi), which pip cannot build without dev headers
-[[ -x "$ROOT/.venv/bin/python" ]] || python3 -m venv --system-site-packages "$ROOT/.venv"
+# system site packages so the venv sees PyGObject (gi), which pip cannot build without dev headers.
+# A venv that cannot import gi (made without them, or left behind by a Python upgrade) is made again.
+if ! "$ROOT/.venv/bin/python" -c 'import gi; gi.require_version("WebKit2", "4.1")' 2>/dev/null; then
+    rm -rf "$ROOT/.venv"
+    python3 -m venv --system-site-packages "$ROOT/.venv"
+fi
 "$ROOT/.venv/bin/pip" install -q -r "$ROOT/requirements.txt"
 
 mkdir -p "$BIN" "$APPS" "$(dirname "$ICON")"
@@ -51,7 +55,7 @@ GenericName=Paper Translator
 GenericName[ko]=논문 번역기
 Comment=Translate English papers into Korean, keeping the layout
 Comment[ko]=영어 논문을 레이아웃 그대로 한글 논문으로
-Exec=$BIN/hanpaper
+Exec="$BIN/hanpaper"
 Icon=hanpaper
 Terminal=false
 Categories=Office;

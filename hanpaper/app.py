@@ -12,6 +12,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,38 +87,56 @@ def _system_dark():
             return "Dark" in r.stdout
         except Exception:  # noqa: BLE001
             return False
-    try:  # GNOME-style setting, also what the xdg portal and most Wayland desktops follow
-        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                           capture_output=True, text=True, timeout=2)
-        if "dark" in r.stdout:
-            return True
-        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-                           capture_output=True, text=True, timeout=2)
-        return "dark" in r.stdout.lower()
-    except Exception:  # noqa: BLE001
-        return "dark" in os.environ.get("GTK_THEME", "").lower()
+    theme = os.environ.get("GTK_THEME", "")              # e.g. Adwaita:dark, set by hand; it wins
+    if theme:
+        return "dark" in theme.lower()
+
+    def ask(cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    # the xdg portal: what GNOME, KDE and most Wayland desktops report (1 = prefer dark, 2 = prefer light)
+    out = ask(["gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+               "--object-path", "/org/freedesktop/portal/desktop",
+               "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"])
+    if "uint32 1" in out:
+        return True
+    if "uint32 2" in out:
+        return False
+    out = ask(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"])
+    if "dark" in out:
+        return True
+    return "dark" in ask(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"]).lower()
 
 
 def reveal(path):
+    path = os.path.abspath(path)
     try:
         if paths.WIN:
             subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-        elif paths.MAC:
+            return
+        if paths.MAC:
             subprocess.Popen(["open", "-R", path])
-        else:
-            # the file manager selects the file (FileManager1 over D-Bus); without one, just open the folder
-            uri = pathlib.Path(os.path.abspath(path)).as_uri()
-            r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
-                                "--object-path", "/org/freedesktop/FileManager1",
-                                "--method", "org.freedesktop.FileManager1.ShowItems", f"['{uri}']", ""],
-                               capture_output=True, timeout=5)
-            if r.returncode != 0:
-                subprocess.Popen(["xdg-open", os.path.dirname(path)])
+            return
+    except OSError:
+        return
+    # Linux: the file manager selects the file (FileManager1 over D-Bus); without one, just open the folder
+    try:
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                            "--object-path", "/org/freedesktop/FileManager1",
+                            "--method", "org.freedesktop.FileManager1.ShowItems", f"['{pathlib.Path(path).as_uri()}']", ""],
+                           capture_output=True, timeout=5)
+        if r.returncode == 0:
+            return
     except (OSError, subprocess.TimeoutExpired):
-        try:
-            subprocess.Popen(["xdg-open", os.path.dirname(path)])
-        except OSError:
-            pass
+        pass
+    try:
+        subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except OSError:
+        pass
 
 
 def _documents():
@@ -198,29 +217,44 @@ def main():
     maxed = {"on": bool(geo.get("max"))}
     # Size and position are recorded as they change: on GTK, closing handlers run on the GUI thread, where
     # reading window.width / window.x waits for that same thread and the window never closes.
+    # Each event handler runs on its own thread, and GTK can report the maximized size just before the
+    # maximized state; that change is undone when the state follows right after, so the normal size is kept.
+    lock = threading.Lock()
     last = {}
+    undo = {"at": 0.0, "prev": {}}
 
-    def on_resized(w, h):
-        if not maxed["on"]:
-            last.update(w=w, h=h)
+    def note(**kv):
+        with lock:
+            if maxed["on"]:
+                return
+            undo.update(at=time.monotonic(), prev=dict(last))
+            last.update(kv)
 
-    def on_moved(x, y):
-        if not maxed["on"]:
-            last.update(x=x, y=y)
+    def on_maximized(*a):
+        with lock:
+            maxed["on"] = True
+            if time.monotonic() - undo["at"] < 0.5:
+                last.clear()
+                last.update(undo["prev"])
+
+    def on_restored(*a):
+        with lock:
+            maxed["on"] = False
 
     def on_closing():
         try:
-            st = dict(geo, max=maxed["on"])
-            st.update(last)
+            with lock:
+                st = dict(geo, max=maxed["on"])
+                st.update(last)
             json.dump(st, open(WINSTATE, "w", encoding="utf-8"))
         except Exception:  # noqa: BLE001
             pass
         return True
 
-    window.events.resized += on_resized
-    window.events.moved += on_moved
-    window.events.maximized += lambda *a: maxed.update(on=True)
-    window.events.restored += lambda *a: maxed.update(on=False)
+    window.events.resized += lambda w, h: note(w=w, h=h)
+    window.events.moved += lambda x, y: note(x=x, y=y)
+    window.events.maximized += on_maximized
+    window.events.restored += on_restored
     window.events.closing += on_closing
     window.events.shown += lambda *a: _caption(dark, "#17181b" if dark else "#f5f5f2")
 

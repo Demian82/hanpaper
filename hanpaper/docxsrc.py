@@ -4,6 +4,7 @@ pictures, fields and footnote marks stay), and Word or LibreOffice turns both do
 import copy
 import html
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -43,6 +44,36 @@ def _soffice():
     return None
 
 
+def _soffice_env(td):
+    """Linux has no Malgun Gothic / Batang, the faces the Korean runs ask for: show LibreOffice the bundled
+    Nanum fonts and map those names onto them (otherwise fontconfig picks any CJK face, often a sans for both)."""
+    env = dict(os.environ)
+    if sys.platform in ("win32", "darwin"):
+        return env
+    fonts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "fonts")
+    if getattr(sys, "frozen", False):
+        fonts = os.path.join(getattr(sys, "_MEIPASS", ""), "hanpaper", "static", "fonts")
+    if not os.path.isdir(fonts):
+        return env
+    base = env.get("FONTCONFIG_FILE") or "/etc/fonts/fonts.conf"
+    alias = "".join(f'''
+  <match target="pattern">
+    <test qual="any" name="family"><string>{a}</string></test>
+    <edit name="family" mode="assign" binding="strong"><string>{b}</string></edit>
+  </match>''' for a, b in (("Malgun Gothic", "NanumGothic"), ("맑은 고딕", "NanumGothic"), ("Batang", "NanumMyeongjo"), ("바탕", "NanumMyeongjo")))
+    fc = os.path.join(td, "fonts.conf")
+    with open(fc, "w", encoding="utf-8") as f:
+        f.write(f'''<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <include ignore_missing="yes">{html.escape(base)}</include>
+  <dir>{html.escape(fonts)}</dir>{alias}
+</fontconfig>
+''')
+    env["FONTCONFIG_FILE"] = fc
+    return env
+
+
 _WORD_PS = r"""
 $ErrorActionPreference = 'Stop'
 $w = New-Object -ComObject Word.Application
@@ -74,8 +105,11 @@ def to_pdf(src, out, timeout=300):
         with tempfile.TemporaryDirectory() as td:
             tmp_in = os.path.join(td, "in.docx")
             shutil.copy(src, tmp_in)
+            # a profile of its own: with the user's LibreOffice open, a headless run on the shared profile does nothing
+            prof = pathlib.Path(os.path.join(td, "profile")).as_uri()
             try:
-                subprocess.run([so, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", td, tmp_in], capture_output=True,
+                subprocess.run([so, f"-env:UserInstallation={prof}", "--headless", "--norestore", "--convert-to", "pdf",
+                                "--outdir", td, tmp_in], env=_soffice_env(td), capture_output=True,
                                timeout=timeout, creationflags=0x08000000 if sys.platform == "win32" else 0)
             except Exception as ex:  # noqa: BLE001
                 errs.append(f"LibreOffice: {ex}")

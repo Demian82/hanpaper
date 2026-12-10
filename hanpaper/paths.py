@@ -34,6 +34,17 @@ os.makedirs(PAPERS, exist_ok=True)
 NOWIN = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
 
 
+def cli_dirs():
+    """Where CLIs such as claude, codex and node usually live. Apps started from a launcher (macOS Finder,
+    a Linux .desktop entry) may not get the shell PATH that has them."""
+    home = os.path.expanduser("~")
+    dirs = [os.path.join(home, ".local", "bin"), os.path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    nvm = os.path.join(home, ".nvm", "versions", "node")
+    if os.path.isdir(nvm):
+        dirs += [os.path.join(nvm, v, "bin") for v in sorted(os.listdir(nvm), reverse=True)]
+    return dirs
+
+
 def claude_exe():
     """The Claude Code CLI. GUI apps on macOS do not get the shell PATH, so the usual install places are tried too."""
     found = shutil.which("claude")

@@ -31,8 +31,9 @@ class LLMError(Exception):
 
 def _env():
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "ANTHROPIC_API_KEY")}
-    if paths.MAC:                                     # GUI apps on macOS start with a bare PATH; node may be needed
-        env["PATH"] = ":".join([env.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")])
+    if not paths.WIN:                                 # launched GUI apps may start with a bare PATH; node may be needed
+        cur = [d for d in env.get("PATH", "").split(os.pathsep) if d]
+        env["PATH"] = os.pathsep.join(cur + [d for d in paths.cli_dirs() if d not in cur and os.path.isdir(d)])
     return env
 
 
@@ -240,9 +241,7 @@ def _codex_exe():
     found = shutil.which("codex")
     if found:
         return found
-    home = os.path.expanduser("~")
-    cands = [os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"), os.path.join(home, ".local", "bin", "codex"),
-             "/opt/homebrew/bin/codex", "/usr/local/bin/codex", os.path.join(home, ".npm-global", "bin", "codex")]
+    cands = [os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd")] + [os.path.join(d, "codex") for d in paths.cli_dirs()]
     return next((c for c in cands if os.path.isfile(c)), None)
 
 
