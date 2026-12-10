@@ -1,4 +1,4 @@
-"""Where things live, on Windows and macOS, from source or as a bundled app."""
+"""Where things live, on Windows, macOS and Linux, from source or as a bundled app."""
 import os
 import shutil
 import sys
@@ -9,6 +9,7 @@ VERSION = "1.2.2"
 FROZEN = bool(getattr(sys, "frozen", False))
 WIN = sys.platform == "win32"
 MAC = sys.platform == "darwin"
+LINUX = sys.platform.startswith("linux")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RES = os.path.join(getattr(sys, "_MEIPASS", ""), "hanpaper") if FROZEN else HERE
@@ -35,36 +36,34 @@ NOWIN = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
 
 
 def cli_dirs():
-    """Where CLIs such as claude, codex and node usually live. Apps started from a launcher (macOS Finder,
-    a Linux .desktop entry) may not get the shell PATH that has them."""
+    """Usual user/global CLI install directories (GUI apps on macOS/Linux often miss shell PATH additions)."""
     home = os.path.expanduser("~")
-    dirs = [os.path.join(home, ".local", "bin"), os.path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    dirs = [os.path.join(home, ".local", "bin"), os.path.join(home, ".claude", "local"),
+            os.path.join(home, ".npm-global", "bin"), os.path.join(home, ".volta", "bin"),
+            os.path.join(home, ".bun", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    if WIN:
+        dirs += [os.path.join(os.environ.get("APPDATA", ""), "npm"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "claude")]
     nvm = os.path.join(home, ".nvm", "versions", "node")
     if os.path.isdir(nvm):
-        dirs += [os.path.join(nvm, v, "bin") for v in sorted(os.listdir(nvm), reverse=True)]
+        for v in sorted(os.listdir(nvm), reverse=True):
+            dirs.append(os.path.join(nvm, v, "bin"))
     return dirs
 
 
-def claude_exe():
-    """The Claude Code CLI. GUI apps on macOS do not get the shell PATH, so the usual install places are tried too."""
-    found = shutil.which("claude")
+def find_cli(name, win_names=None):
+    """Locate a CLI executable on PATH or in common install locations."""
+    found = shutil.which(name)
     if found:
         return found
-    home = os.path.expanduser("~")
-    dirs = [os.path.join(home, ".local", "bin"), os.path.join(home, ".claude", "local"),
-            os.path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-    if WIN:
-        dirs += [os.path.join(os.environ.get("APPDATA", ""), "npm"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "claude")]
-    names = ("claude.exe", "claude.cmd") if WIN else ("claude",)
-    for d in dirs:
+    names = (win_names or (f"{name}.exe", f"{name}.cmd")) if WIN else (name,)
+    for d in cli_dirs():
         for n in names:
             f = os.path.join(d, n)
             if os.path.isfile(f):
                 return f
-    nvm = os.path.join(home, ".nvm", "versions", "node")
-    if os.path.isdir(nvm):
-        for v in sorted(os.listdir(nvm), reverse=True):
-            f = os.path.join(nvm, v, "bin", "claude")
-            if os.path.isfile(f):
-                return f
     return None
+
+
+def claude_exe():
+    """The Claude Code CLI. GUI apps on macOS/Linux do not get the shell PATH, so the usual install places are tried too."""
+    return find_cli("claude", ("claude.exe", "claude.cmd"))

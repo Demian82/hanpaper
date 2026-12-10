@@ -1,8 +1,8 @@
-"""Hanpaper (한페이퍼) desktop app: the local server in a native window (Edge WebView2 on Windows, WKWebView on macOS,
-WebKitGTK on Linux).
+"""Hanpaper (한페이퍼) desktop app: the local server in a native window
+(Edge WebView2 on Windows, WKWebView on macOS, WebKitGTK or Qt WebEngine on Linux).
 
-  python hanpaper/app.py        from source
-  Hanpaper.exe / Hanpaper.app      installed
+  python hanpaper/app.py                 from source
+  Hanpaper.exe / Hanpaper.app / Hanpaper installed
 
 One instance per user: starting it again brings the open window to the front.
 """
@@ -87,6 +87,11 @@ def _system_dark():
             return "Dark" in r.stdout
         except Exception:  # noqa: BLE001
             return False
+    return _linux_dark() if paths.LINUX else False
+
+
+def _linux_dark():
+    """GTK_THEME if set by hand, then the xdg portal, then gsettings."""
     theme = os.environ.get("GTK_THEME", "")              # e.g. Adwaita:dark, set by hand; it wins
     if theme:
         return "dark" in theme.lower()
@@ -134,14 +139,14 @@ def reveal(path):
     except (OSError, subprocess.TimeoutExpired):
         pass
     try:
-        subprocess.Popen(["xdg-open", os.path.dirname(path)])
+        subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)])
     except OSError:
         pass
 
 
 def _documents():
     """The Documents folder; on Linux it can be localized (e.g. ~/문서), so ask xdg-user-dir."""
-    if not (paths.WIN or paths.MAC):
+    if paths.LINUX:
         try:
             r = subprocess.run(["xdg-user-dir", "DOCUMENTS"], capture_output=True, text=True, timeout=2)
             d = r.stdout.strip()
@@ -149,13 +154,14 @@ def _documents():
                 return d
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return os.path.join(os.path.expanduser("~"), "Documents")
+    d = os.path.join(os.path.expanduser("~"), "Documents")
+    return d if os.path.isdir(d) else os.path.expanduser("~")
 
 
 def main():
     if _already_running():
         return
-    if not (paths.WIN or paths.MAC):
+    if paths.LINUX:
         try:  # the Wayland app id / X11 class, so the .desktop file and window rules can match "hanpaper"
             from gi.repository import GLib
             GLib.set_prgname("hanpaper")
@@ -174,9 +180,15 @@ def main():
     except (OSError, ValueError):
         geo = {}
     dark = _system_dark()
+    wayland = paths.LINUX and bool(os.environ.get("WAYLAND_DISPLAY"))   # no global window positions there
+    num = lambda v: isinstance(v, int) and not isinstance(v, bool)        # noqa: E731
+    ww = geo["w"] if num(geo.get("w")) and geo["w"] > 0 else 1560
+    wh = geo["h"] if num(geo.get("h")) and geo["h"] > 0 else 960
+    wx = geo.get("x") if not wayland and num(geo.get("x")) else None
+    wy = geo.get("y") if not wayland and num(geo.get("y")) else None
     window = webview.create_window(
         paths.APP_NAME, f"http://127.0.0.1:{port}/",
-        width=geo.get("w", 1560), height=geo.get("h", 960), x=geo.get("x"), y=geo.get("y"),
+        width=ww, height=wh, x=wx, y=wy,
         maximized=bool(geo.get("max")), min_size=(1100, 680), text_select=True,
         background_color="#17181b" if dark else "#f5f5f2")
 
@@ -185,7 +197,8 @@ def main():
 
     def pick():
         r = window.create_file_dialog(_OPEN, allow_multiple=False, file_types=("논문 파일 (*.pdf;*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex;*.docx)", "PDF (*.pdf)", "LaTeX 소스 (*.zip;*.tar.gz;*.tgz;*.tar;*.gz;*.tex)", "Word (*.docx)", "모든 파일 (*.*)"))
-        return os.path.normpath(r[0]) if r else ""
+        f = (r if isinstance(r, str) else (r[0] if r else "")) or ""
+        return os.path.normpath(f) if f else ""
 
     def save(name):
         start = _documents()
@@ -193,9 +206,9 @@ def main():
         label = {".pdf": "PDF (*.pdf)", ".zip": "LaTeX 소스 압축 (*.zip)", ".docx": "Word (*.docx)", ".md": "Markdown (*.md)"}.get(ext, f"(*{ext})")
         r = window.create_file_dialog(_SAVE, directory=start if os.path.isdir(start) else "", save_filename=name,
                                       file_types=(label,))
-        if not r:
+        f = (r if isinstance(r, str) else (r[0] if r else "")) or ""
+        if not f:
             return ""
-        f = r if isinstance(r, str) else r[0]
         return f if f.lower().endswith(ext) else f + ext
 
     def focus():
@@ -252,17 +265,36 @@ def main():
         return True
 
     window.events.resized += lambda w, h: note(w=w, h=h)
-    window.events.moved += lambda x, y: note(x=x, y=y)
+    if not wayland:
+        window.events.moved += lambda x, y: note(x=x, y=y)
     window.events.maximized += on_maximized
     window.events.restored += on_restored
     window.events.closing += on_closing
     window.events.shown += lambda *a: _caption(dark, "#17181b" if dark else "#f5f5f2")
 
-    webview.start(private_mode=False, storage_path=os.path.join(paths.DATA, "webview"), debug="--debug" in sys.argv)
+    start_kw = {"private_mode": False, "storage_path": os.path.join(paths.DATA, "webview"), "debug": "--debug" in sys.argv}
+    if paths.LINUX:
+        icon = os.path.join(paths.STATIC, "logo.png")
+        if os.path.isfile(icon):
+            start_kw["icon"] = icon
+        if os.environ.get("HANPAPER_GUI"):                # gtk or qt, to pick a backend by hand
+            start_kw["gui"] = os.environ["HANPAPER_GUI"]
     try:
-        os.remove(RUNNING)
-    except OSError:
-        pass
+        webview.start(**start_kw)
+    except Exception as ex:
+        if paths.LINUX:
+            sys.stderr.write(
+                f"Hanpaper: Linux WebView 백엔드를 시작하지 못했습니다 ({ex}).\n"
+                "GTK 백엔드(PyGObject + webkit2gtk-4.1) 또는 Qt 백엔드(qtpy + PySide6 / PyQt6-WebEngine)를 설치하거나,\n"
+                "브라우저 모드로 실행하세요: python hanpaper/server.py\n"
+            )
+            raise SystemExit(1)
+        raise
+    finally:
+        try:
+            os.remove(RUNNING)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
