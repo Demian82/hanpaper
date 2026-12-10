@@ -7,6 +7,7 @@
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/Mingjaam/hanpaper/total?style=flat-square&color=7b4fd6&label=%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C" alt="다운로드"></a>
   <img src="https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-18181b?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 · 11">
   <img src="https://img.shields.io/badge/macOS%2013%2B-18181b?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
+  <img src="https://img.shields.io/badge/Linux%20x86__64%20%C2%B7%20ARM64-18181b?style=flat-square&logo=linux&logoColor=white" alt="Linux x86_64 · ARM64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -104,6 +105,7 @@ PDF 대신 원본을 넣으면 더 정확합니다. 원본의 글만 번역해 �
 |:---|:---|:---|
 | **Windows 10 · 11** | [`Hanpaper-Setup.exe`](../../releases/latest/download/Hanpaper-Setup.exe) | 관리자 권한 없이 설치돼요. 압축 파일은 [`Hanpaper-windows-x64.zip`](../../releases/latest/download/Hanpaper-windows-x64.zip) |
 | **macOS 13+** | [`Hanpaper.dmg`](../../releases/latest/download/Hanpaper.dmg) | 앱을 응용 프로그램 폴더로 끌어다 놓으세요. 압축 파일은 [`Hanpaper-macos.zip`](../../releases/latest/download/Hanpaper-macos.zip) |
+| **Linux** | [`Hanpaper-linux-x86_64.tar.gz`](../../releases/latest/download/Hanpaper-linux-x86_64.tar.gz) · [`aarch64`](../../releases/latest/download/Hanpaper-linux-aarch64.tar.gz) | 압축을 풀고 `./Hanpaper`로 실행합니다. 앱 런처 등록은 `./install-desktop.sh` |
 
 > macOS 앱은 Apple Developer ID로 서명하고 Apple 공증을 받았어요. 처음 열 때 "인터넷에서 받은 앱" 확인 창만 한 번 뜹니다.
 >
@@ -121,7 +123,7 @@ PDF 대신 원본을 넣으면 더 정확합니다. 원본의 글만 번역해 �
 | **Codex** | [Codex CLI](https://github.com/openai/codex)를 설치하고 `codex login`으로 로그인하면 그대로 씁니다. | OpenAI Platform에서 발급한 키 |
 
 - 기본 번역 모델은 Claude Opus 5.5이고, 설정에서 모델·꼼꼼함·동시 작업 수를 바꿀 수 있어요.
-- API 키는 내 PC의 사용자 폴더(`%APPDATA%\Hanpaper`, macOS는 `~/Library/Application Support/Hanpaper`)에만 저장됩니다.
+- API 키는 내 PC의 사용자 폴더(`%APPDATA%\Hanpaper`, macOS는 `~/Library/Application Support/Hanpaper`, Linux는 `~/.local/share/Hanpaper`)에만 저장됩니다.
 
 ## 이렇게 동작해요
 
@@ -166,14 +168,16 @@ PDF 분석과 조판은 모두 내 PC에서 합니다. 번역할 문단의 글�
 
 ```bash
 git clone https://github.com/Mingjaam/hanpaper && cd hanpaper
-python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # macOS: .venv/bin/pip
-python hanpaper/app.py           # 앱 창으로 실행
+python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # macOS/Linux: .venv/bin/pip
+python hanpaper/app.py           # 앱 창으로 실행 (Linux는 PySide6+qtpy 또는 PyGObject+webkit2gtk-4.1 필요)
 python hanpaper/server.py        # 브라우저로 실행 (http://127.0.0.1:8790)
 ```
 
 - Windows 설치 파일: `packaging\build.bat` (PyInstaller + Inno Setup) → `packaging\Output\Hanpaper-Setup.exe`
 - macOS 앱: `bash packaging/build_mac.sh` → `dist/Hanpaper.dmg`
-- `v*` 태그를 올리면 GitHub Actions가 두 운영체제용 설치 파일을 만들어 Release에 붙이고, `main`에 올리면 웹사이트를 배포합니다.
+- Linux 소스 설치(실행기 등록까지): `bash packaging/install_linux.sh` → `hanpaper` 명령과 앱 실행기의 '한페이퍼' (지우기는 `--uninstall`)
+- Linux 번들: `bash packaging/build_linux.sh` → `dist/Hanpaper-linux-<arch>.tar.gz` (기본 Qt WebEngine, 시스템 WebKitGTK 사용 시 `HANPAPER_LINUX_GUI=gtk`)
+- `v*` 태그를 올리면 GitHub Actions가 세 운영체제용 설치 파일을 만들어 Release에 붙이고, `main`에 올리면 웹사이트를 배포합니다.
 
 구성: Python · [PyMuPDF](https://pymupdf.readthedocs.io/)(분석·조판) · [pywebview](https://pywebview.flowrl.com/)(앱 창) · 바닐라 JS 화면 · LaTeX 소스는 [Tectonic](https://tectonic-typesetting.github.io/)과 SyncTeX, Word는 [lxml](https://lxml.de/).
 

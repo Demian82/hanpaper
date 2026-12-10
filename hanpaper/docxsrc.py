@@ -4,6 +4,7 @@ pictures, fields and footnote marks stay), and Word or LibreOffice turns both do
 import copy
 import html
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -15,6 +16,8 @@ from collections import Counter
 
 import pymupdf
 from lxml import etree
+
+import paths
 
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
@@ -37,10 +40,42 @@ def _soffice():
         if p:
             return p
     for p in (r"C:\Program Files\LibreOffice\program\soffice.exe", r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-              "/Applications/LibreOffice.app/Contents/MacOS/soffice"):
+              "/Applications/LibreOffice.app/Contents/MacOS/soffice", "/snap/bin/libreoffice"):
         if os.path.exists(p):
             return p
     return None
+
+
+# the faces the Korean runs ask for (English and Korean names) -> the bundled Nanum fonts; without this
+# fontconfig picks any CJK face, often a sans for both
+_FONT_ALIASES = (("Malgun Gothic", "NanumGothic"), ("맑은 고딕", "NanumGothic"), ("Batang", "NanumMyeongjo"), ("바탕", "NanumMyeongjo"))
+
+
+def _soffice_env(td):
+    """On Linux, expose Hanpaper's bundled Nanum fonts to LibreOffice and map Malgun Gothic / Batang onto them."""
+    env = dict(os.environ)
+    if not paths.LINUX:
+        return env
+    fonts_dir = os.path.join(paths.STATIC, "fonts")
+    if not os.path.isdir(fonts_dir):
+        return env
+    base = env.get("FONTCONFIG_FILE") or "/etc/fonts/fonts.conf"
+    fc = os.path.join(td, "fonts.conf")
+    with open(fc, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0"?>\n'
+            '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+            '<fontconfig>\n'
+            f'  <include ignore_missing="yes">{html.escape(base)}</include>\n'
+            f'  <dir>{html.escape(fonts_dir)}</dir>\n'
+            + "".join('  <match target="pattern">\n'
+                      f'    <test qual="any" name="family"><string>{a}</string></test>\n'
+                      f'    <edit name="family" mode="assign" binding="strong"><string>{b}</string></edit>\n'
+                      '  </match>\n' for a, b in _FONT_ALIASES) +
+            '</fontconfig>\n'
+        )
+    env["FONTCONFIG_FILE"] = fc
+    return env
 
 
 _WORD_PS = r"""
@@ -73,10 +108,12 @@ def to_pdf(src, out, timeout=300):
     if so:
         with tempfile.TemporaryDirectory() as td:
             tmp_in = os.path.join(td, "in.docx")
+            prof = pathlib.Path(os.path.join(td, "lo_profile")).as_uri()
             shutil.copy(src, tmp_in)
             try:
-                subprocess.run([so, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", td, tmp_in], capture_output=True,
-                               timeout=timeout, creationflags=0x08000000 if sys.platform == "win32" else 0)
+                subprocess.run([so, f"-env:UserInstallation={prof}", "--headless", "--norestore", "--convert-to", "pdf",
+                                "--outdir", td, tmp_in], env=_soffice_env(td), capture_output=True, timeout=timeout,
+                               creationflags=0x08000000 if sys.platform == "win32" else 0)
             except Exception as ex:  # noqa: BLE001
                 errs.append(f"LibreOffice: {ex}")
             res = os.path.join(td, "in.pdf")
